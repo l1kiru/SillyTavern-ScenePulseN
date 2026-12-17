@@ -1,3 +1,4 @@
+import { installChatDisk } from './helpers/chat-disk.mjs';
 // Expected swipe rebind: Together freezes swipe_id at inject; ST advances
 // after new sibling finishes. Rebind must not fire on backward browse or
 // real parent/chat branch changes.
@@ -13,6 +14,7 @@ const ctx = {
     extensionSettings: { scenepulse: {} },
     saveMetadata() {}, saveSettingsDebounced() {},
 };
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 globalThis.toastr = { error() {}, warning() {}, info() {}, success() {} };
@@ -30,7 +32,7 @@ globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 720 
 const { rebindInlineCtxForExpectedSwipe } = await import('../src/generation/inline-ctx.js');
 const { currentChatKey, currentChatFingerprint, captureOperationOwner } = await import('../src/message-fingerprint.js');
 const state = await import('../src/state.js');
-const { getSnapshotFor, clearAllSnapshots, saveSnapshot } = await import('../src/settings.js');
+const { getSnapshotFor, stageSnapshot: saveSnapshot } = await import('../src/settings.js');
 const {
     buildPromptInjectionPlan,
     _resetPromptInjectionModuleForTests,
@@ -114,7 +116,7 @@ ctx.chat[1].swipe_id = 2;
 }
 
 // 5) After rebind, snapshot write targets active swipe 2 (pipeline uses same swipeId)
-clearAllSnapshots();
+ctx.chatMetadata.scenepulse = { snapshots: {}, swipeSnapshots: {} };
 ctx.chat[1].swipe_id = 2;
 ctx.chat[1].mes = ctx.chat[1].swipes[2];
 const rebound = rebindInlineCtxForExpectedSwipe(baseCtx({ swipeId: 1, owner: captureOperationOwner(1, 1) }), 1);
@@ -124,7 +126,7 @@ eq('writes under rebound swipe 2', getSnapshotFor(1, 2)?.sceneSummary, 'Rebound 
 eq('swipe 1 remains empty', getSnapshotFor(1, 1), null);
 
 // 6) Rebind also retargets PromptInjectionPlan + runtime metrics so SP Context meta saves
-clearAllSnapshots();
+ctx.chatMetadata.scenepulse = { snapshots: {}, swipeSnapshots: {} };
 _resetPromptInjectionModuleForTests();
 ctx.chat[1].swipe_id = 2;
 ctx.chat[1].mes = ctx.chat[1].swipes[2];
@@ -170,6 +172,7 @@ ctx.chat[1].mes = ctx.chat[1].swipes[2];
         !!serializePromptInjectionMeta(state.getActivePromptInjectionRun(), 'verified')?.tokens?.totalInput,
     );
 
+    disk.commit();
     const saved = await processExtraction(
         1,
         { sceneSummary: 'SP Context kept', charactersPresent: ['Alice'] },
@@ -192,7 +195,9 @@ ctx.chat[1].mes = ctx.chat[1].swipes[2];
             unlockGen: false,
         },
     );
-    assertTrue('pipeline saved rebound swipe', !!saved);
+    assertTrue('pipeline accepted rebound swipe', !!saved);
+    await disk.nativeSave();
+    eq('saved JSONL targets the rebound swipe', disk.header.scenepulse.swipeSnapshots[1][2].sceneSummary, 'SP Context kept');
     eq(
         'saved snapshot keeps SP Context tokens',
         getSnapshotFor(1, 2)?._spMeta?.promptInjection?.tokens?.totalInput,

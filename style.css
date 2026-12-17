@@ -39,3 +39,10 @@
 
 /* Safety: hide message text flagged as containing tracker markers (cleared after extraction) */
 .mes_text[data-sp-has-tracker] { max-height: 0 !important; overflow: hidden !important; }
+
+.sp-chat-save-status {
+    padding: 0.4em 0.65em;
+    font-size: 0.85em;
+    overflow-wrap: anywhere;
+    border-bottom: 1px solid var(--SmartThemeBorderColor);
+}

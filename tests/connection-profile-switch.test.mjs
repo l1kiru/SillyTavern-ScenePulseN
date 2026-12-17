@@ -1,3 +1,4 @@
+import { installChatDisk } from './helpers/chat-disk.mjs';
 // Connection profile switches must be scoped to ScenePulse's own request.
 
 const profileEl={
@@ -8,7 +9,7 @@ const profileEl={
 let setCalls=[];
 let saveCalls=0;
 const ctx={
-    chat:[],
+    chatId:'switch', chat:[{is_user:false,mes:'Welcome'}],
     chatMetadata:{scenepulse:{snapshots:{}}},
     extensionSettings:{scenepulse:{}},
     async saveChat(){saveCalls++},
@@ -20,6 +21,7 @@ const ctx={
     },
 };
 
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern={getContext:()=>ctx};
 globalThis.localStorage={getItem:()=>null,setItem(){}};
 globalThis.toastr={error(){},warning(){},info(){},success(){}};
@@ -62,7 +64,15 @@ await withProfileAndPreset('tracker-profile', '', async()=>{
 eq('explicit profile runs callback',ran,true);
 eq('explicit profile switches and restores through ST API',setCalls,['tracker-profile','old-profile']);
 eq('explicit profile restores selector value',profileEl.value,'old-profile');
-eq('explicit profile saves before switch and restore',saveCalls,2);
+eq('explicit profile verifies the saved chat before switching',disk.reads,1);
+eq('switch and restore never overwrite chat history',saveCalls,0);
+ctx.chat.push({is_user:true,mes:'Not saved yet'});
+let blocked=false;
+try { await withProfileAndPreset('other-profile','',async()=>{}); } catch { blocked=true; }
+eq('uncommitted chat blocks profile switch',blocked,true);
+eq('no switch when the disk and tab differ',setCalls,['tracker-profile','old-profile']);
+eq('no attempt to force save unsaved history',saveCalls,0);
+disk.commit();
 
 ran=false;setCalls=[];saveCalls=0;profileEl.value='old-profile';
 ctx.setConnectionProfile=async value=>{

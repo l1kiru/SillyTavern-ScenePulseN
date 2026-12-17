@@ -1,180 +1,180 @@
 {
-  "sourceKeyCount": 1381,
+  "sourceKeyCount": 1386,
   "note": "A value equal to its English key is an explicit English fallback, not a completed translation.",
   "languages": {
     "Russian": {
       "file": "russian.json",
-      "translated": 1381,
+      "translated": 1386,
       "fallback": 0,
       "coveragePercent": 100
     },
     "Japanese": {
       "file": "japanese.json",
-      "translated": 249,
-      "fallback": 1132,
-      "coveragePercent": 18
+      "translated": 244,
+      "fallback": 1142,
+      "coveragePercent": 17.6
     },
     "Korean": {
       "file": "korean.json",
-      "translated": 249,
-      "fallback": 1132,
-      "coveragePercent": 18
+      "translated": 244,
+      "fallback": 1142,
+      "coveragePercent": 17.6
     },
     "Chinese (Simplified)": {
       "file": "chinese-simplified.json",
-      "translated": 248,
-      "fallback": 1133,
-      "coveragePercent": 18
+      "translated": 243,
+      "fallback": 1143,
+      "coveragePercent": 17.5
     },
     "Chinese (Traditional)": {
       "file": "chinese-traditional.json",
-      "translated": 248,
-      "fallback": 1133,
-      "coveragePercent": 18
+      "translated": 243,
+      "fallback": 1143,
+      "coveragePercent": 17.5
     },
     "Spanish": {
       "file": "spanish.json",
-      "translated": 240,
-      "fallback": 1141,
-      "coveragePercent": 17.4
+      "translated": 235,
+      "fallback": 1151,
+      "coveragePercent": 17
     },
     "Hindi": {
       "file": "hindi.json",
-      "translated": 249,
-      "fallback": 1132,
-      "coveragePercent": 18
+      "translated": 244,
+      "fallback": 1142,
+      "coveragePercent": 17.6
     },
     "Arabic": {
       "file": "arabic.json",
-      "translated": 249,
-      "fallback": 1132,
-      "coveragePercent": 18
+      "translated": 244,
+      "fallback": 1142,
+      "coveragePercent": 17.6
     },
     "Portuguese": {
       "file": "portuguese.json",
-      "translated": 244,
-      "fallback": 1137,
-      "coveragePercent": 17.7
+      "translated": 239,
+      "fallback": 1147,
+      "coveragePercent": 17.2
     },
     "French": {
       "file": "french.json",
-      "translated": 233,
-      "fallback": 1148,
-      "coveragePercent": 16.9
+      "translated": 228,
+      "fallback": 1158,
+      "coveragePercent": 16.5
     },
     "German": {
       "file": "german.json",
-      "translated": 236,
-      "fallback": 1145,
-      "coveragePercent": 17.1
+      "translated": 231,
+      "fallback": 1155,
+      "coveragePercent": 16.7
     },
     "Turkish": {
       "file": "turkish.json",
-      "translated": 247,
-      "fallback": 1134,
-      "coveragePercent": 17.9
+      "translated": 242,
+      "fallback": 1144,
+      "coveragePercent": 17.5
     },
     "Vietnamese": {
       "file": "vietnamese.json",
-      "translated": 248,
-      "fallback": 1133,
-      "coveragePercent": 18
+      "translated": 243,
+      "fallback": 1143,
+      "coveragePercent": 17.5
     },
     "Italian": {
       "file": "italian.json",
-      "translated": 242,
-      "fallback": 1139,
-      "coveragePercent": 17.5
+      "translated": 237,
+      "fallback": 1149,
+      "coveragePercent": 17.1
     },
     "Thai": {
       "file": "thai.json",
-      "translated": 249,
-      "fallback": 1132,
-      "coveragePercent": 18
+      "translated": 244,
+      "fallback": 1142,
+      "coveragePercent": 17.6
     },
     "Polish": {
       "file": "polish.json",
-      "translated": 246,
-      "fallback": 1135,
-      "coveragePercent": 17.8
+      "translated": 241,
+      "fallback": 1145,
+      "coveragePercent": 17.4
     },
     "Ukrainian": {
       "file": "ukrainian.json",
-      "translated": 249,
-      "fallback": 1132,
-      "coveragePercent": 18
+      "translated": 244,
+      "fallback": 1142,
+      "coveragePercent": 17.6
     },
     "Indonesian": {
       "file": "indonesian.json",
-      "translated": 236,
-      "fallback": 1145,
-      "coveragePercent": 17.1
+      "translated": 231,
+      "fallback": 1155,
+      "coveragePercent": 16.7
     },
     "Dutch": {
       "file": "dutch.json",
-      "translated": 234,
-      "fallback": 1147,
-      "coveragePercent": 16.9
+      "translated": 229,
+      "fallback": 1157,
+      "coveragePercent": 16.5
     },
     "Romanian": {
       "file": "romanian.json",
-      "translated": 239,
-      "fallback": 1142,
-      "coveragePercent": 17.3
+      "translated": 234,
+      "fallback": 1152,
+      "coveragePercent": 16.9
     },
     "Czech": {
       "file": "czech.json",
-      "translated": 249,
-      "fallback": 1132,
-      "coveragePercent": 18
+      "translated": 244,
+      "fallback": 1142,
+      "coveragePercent": 17.6
     },
     "Greek": {
       "file": "greek.json",
-      "translated": 249,
-      "fallback": 1132,
-      "coveragePercent": 18
+      "translated": 244,
+      "fallback": 1142,
+      "coveragePercent": 17.6
     },
     "Hungarian": {
       "file": "hungarian.json",
-      "translated": 244,
-      "fallback": 1137,
-      "coveragePercent": 17.7
+      "translated": 239,
+      "fallback": 1147,
+      "coveragePercent": 17.2
     },
     "Swedish": {
       "file": "swedish.json",
-      "translated": 236,
-      "fallback": 1145,
-      "coveragePercent": 17.1
+      "translated": 231,
+      "fallback": 1155,
+      "coveragePercent": 16.7
     },
     "Malay": {
       "file": "malay.json",
-      "translated": 239,
-      "fallback": 1142,
-      "coveragePercent": 17.3
+      "translated": 234,
+      "fallback": 1152,
+      "coveragePercent": 16.9
     },
     "Finnish": {
       "file": "finnish.json",
-      "translated": 249,
-      "fallback": 1132,
-      "coveragePercent": 18
+      "translated": 244,
+      "fallback": 1142,
+      "coveragePercent": 17.6
     },
     "Danish": {
       "file": "danish.json",
-      "translated": 235,
-      "fallback": 1146,
-      "coveragePercent": 17
+      "translated": 230,
+      "fallback": 1156,
+      "coveragePercent": 16.6
     },
     "Norwegian": {
       "file": "norwegian.json",
-      "translated": 236,
-      "fallback": 1145,
-      "coveragePercent": 17.1
+      "translated": 231,
+      "fallback": 1155,
+      "coveragePercent": 16.7
     },
     "Hebrew": {
       "file": "hebrew.json",
-      "translated": 249,
-      "fallback": 1132,
-      "coveragePercent": 18
+      "translated": 244,
+      "fallback": 1142,
+      "coveragePercent": 17.6
     }
   }
 }

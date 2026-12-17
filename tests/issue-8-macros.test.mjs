@@ -57,11 +57,11 @@ function assertContains(name, haystack, needle) {
 
 // Inject a snapshot at id 0 so getLatestSnapshot() returns it.
 function setSnapshot(snap) {
-    settings.clearAllSnapshots();
-    settings.saveSnapshot(0, snap, 0);
+    _stCtx.chatMetadata.scenepulse = { snapshots: {}, swipeSnapshots: {} };
+    settings.stageSnapshot(0, snap, 0);
 }
 function clearSnapshot() {
-    settings.clearAllSnapshots();
+    _stCtx.chatMetadata.scenepulse = { snapshots: {}, swipeSnapshots: {} };
 }
 function resetAll() {
     _stCtx.extensionSettings.scenepulse = {};

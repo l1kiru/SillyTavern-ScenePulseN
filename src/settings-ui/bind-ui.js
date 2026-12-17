@@ -1,3 +1,4 @@
+import { captureMetadataWrite } from '../chat-metadata-write.js';
 // ScenePulse — Bind UI Module
 // Extracted from index.js lines 5132-5368
 
@@ -12,7 +13,7 @@ import {
     getLatestSnapshot, clearAllSnapshots, buildProfileView,
     canGenerateScene, getLastAssistantMessageIndex, reconcileTrackerStructureChange
 } from '../settings.js';
-import { genNonce, genMeta, setLastGenSource } from '../state.js';
+import { genNonce, setLastGenSource } from '../state.js';
 import { customPanelSectionKey, getActiveProfile, updateActiveProfile, createProfile, duplicateProfile, renameProfile, deleteProfile, setActiveProfile, validateImportedProfile, validateImportedConfigSettings, importProfile, exportProfile, migrateLegacySettingsToProfile } from '../profiles.js';
 import { normalizeTrackerPromptStyle } from '../prompts/together-framing.js';
 import { updatePanel } from '../ui/update-panel.js';
@@ -34,7 +35,6 @@ import { startGuidedTour } from './guided-tour.js';
 import { t, resetI18nCache, initI18n } from '../i18n.js';
 import { createSettings } from './create-settings.js';
 import { renderCustomPanelsMgr } from './custom-panels.js';
-import { renderEmptyState } from '../ui/empty-state.js';
 
 let _globalDebugShortcutBound=false;
 let _crashLogModulePromise=null;
@@ -497,11 +497,11 @@ export function bindUI(){const s=getSettings();
         if(genNonce>preNonce+1){log('Settings gen: stale caller');return}
         hideStopButton();stopElapsedTimer();
         clearLoadingOverlay(body);clearThoughtLoading();
-        if(r)toastr.success(t('Done'));
-        else{toastr.error(t('Failed'));const snap=getLatestSnapshot();if(snap){const norm=normalizeTracker(snap);updatePanel(norm)}}});
+        if(!r){toastr.error(t('Failed'));const snap=getLatestSnapshot();if(snap){const norm=normalizeTracker(snap);updatePanel(norm)}}});
     $('#sp-btn-clear').on('click',async()=>{
+        const ticket = captureMetadataWrite();
         if(!await spConfirm(t('Clear Data'),t('Remove all tracker snapshots from this chat? Your settings are preserved.')))return;
-        clearAllSnapshots();SillyTavern.getContext().saveMetadata();document.querySelectorAll('.sp-thoughts').forEach(e=>e.remove());const tp=document.getElementById('sp-thought-panel');if(tp)tp.classList.remove('sp-tp-visible');renderEmptyState({title:t('Data cleared')});genMeta.promptTokens=0;genMeta.completionTokens=0;genMeta.elapsed=0;toastr.info(t('Cleared'));
+        await clearAllSnapshots(ticket);
     });
     $('#sp-btn-reset').on('click',async()=>{
         if(!await spConfirm(t('Reset Settings'),t('Reset all ScenePulse settings to defaults? Tracker data is preserved.')))return;

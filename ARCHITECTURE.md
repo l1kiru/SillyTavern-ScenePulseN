@@ -401,3 +401,13 @@ reload. Crash-log uploads are serialized so cleanup cannot be overwritten by an
 older upload; uploads have a bounded timeout and cleanup reports server failure.
 The server log is emptied, rather than deleting unrelated files. There is no
 automatic cleanup hook on ordinary uninstall.
+
+## Chat persistence in 7.2.2-rc.1
+
+`src/chat-metadata-write.js` owns the in-memory queue. A ticket binds the header, session, group or avatar, file name, integrity value and epoch. One batch can be in flight while later edits accumulate in a tail. Manual edits debounce for one second with a three-second cap. Snapshot generation schedules a flush immediately. Separate checks that the reply reached disk before analysis. Together observes the native save and verifies it by reading the export.
+
+The coordinator compares JSONL history and non-Pulse metadata before invoking the host save. A three-way comparison accepts independent changes and rejects incompatible updates. Arrays and generated snapshot slots are indivisible. A clear revision prevents merging across a reset. Readback checks history and scene content even if the host returned normally. An unknown outcome is checked again before replay. A competing scene with matching history replaces the speculative view. Structural events invalidate generation tickets and require target revalidation or matching history.
+
+The host saves the entire active chat and can defer choosing the destination. No server-side revision check protects the interval between export and commit. Two clients can both pass preflight, write in sequence and lose an edit even after an earlier successful readback. Avoid simultaneous writers. Time and bandwidth grow with the full JSONL size.
+
+`src/branch-memory.js` and `src/settings.js` project snapshots onto verified history, including swipe identity and repeated occurrences. Cold branch verification follows parent files. An HTTP 404 represents a missing parent. Other read failures block destructive migration. Only the child is rewritten. Source-tagged Wiki facts from pruned snapshots allow reconstruction without copying future parent knowledge. These facts add metadata beyond the snapshot limit.

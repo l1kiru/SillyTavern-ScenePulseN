@@ -1,3 +1,4 @@
+import { saveEditedMetadata } from './chat-metadata-write.js';
 // src/profiles.js — Prompt + Schema Profile system (issue #15, v6.13.0)
 //
 // A "profile" is a self-contained bundle that drives schema + prompt
@@ -913,7 +914,7 @@ export function deleteProfile(s, profileId) {
         const cm = SillyTavern.getContext().chatMetadata;
         if (cm && cm.scenepulse && cm.scenepulse.activeProfileId === profileId) {
             cm.scenepulse.activeProfileId = null;
-            try { SillyTavern.getContext().saveMetadata(); } catch {}
+            try { void saveEditedMetadata(); } catch {}
         }
     } catch {}
     return s.activeProfileId;
@@ -939,7 +940,7 @@ export function setChatActiveProfile(profileId) {
         if (!ctx.chatMetadata.scenepulse) ctx.chatMetadata.scenepulse = { snapshots: {} };
         if (profileId) ctx.chatMetadata.scenepulse.activeProfileId = profileId;
         else delete ctx.chatMetadata.scenepulse.activeProfileId;
-        try { ctx.saveMetadata(); } catch {}
+        try { void saveEditedMetadata(); } catch {}
         return true;
     } catch { return false; }
 }

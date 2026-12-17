@@ -1,5 +1,4 @@
-import { estimateTokens } from './src/token-count.js';
-import { initPersonaGuard, disposePersonaGuard } from './src/ui/persona-guard-ui.js';
+import { resumeMetadata, revalidatePendingMetadata, confirmPendingMetadata, observeChatMetadata, refreshMetadataNotice } from './src/chat-metadata-write.js';
 import { cleanExtensionData } from './src/extension-cleanup.js';
 // ScenePulse — Modular Architecture
 // Thin entry point: imports, event wiring, globalThis export
@@ -12,9 +11,8 @@ import { installCrashLog, clearForCleanup } from './src/crash-log.js';
 
 // ── Core Logic ──
 import {
-    generating, genNonce, genMeta,
+    generating, genNonce,
     inlineGenStartMs,
-    inlineExtractionDone,
     inlineGenerationContext,
     pendingInlineIdx,
     setGenerating, setGenNonce, setCancelRequested, setCurrentSnapshotMesIdx,
@@ -29,22 +27,20 @@ import {
 import {
     getSettings, anyPanelsActive,
     getLatestSnapshot, getLatestSnapshotEntry, getActiveSwipeId, getTrustedSnapshotFor,
-    ensureChatSaved, invalidateSettingsCache, forceFullStateRefresh,
-    syncPinnedLibraryIntoChat
+    invalidateSettingsCache, forceFullStateRefresh,
+    syncPinnedLibraryIntoChat, verifyLoadedBranch, rememberChatForBranch
 } from './src/settings.js';
 import { normalizeTracker, clearNormCache } from './src/normalize.js';
 import { resetColorMap } from './src/color.js';
 import { initI18n, t } from './src/i18n.js';
 
 // ── Generation ──
-import { extractInlineTrackerWithReplySplit } from './src/generation/extraction.js';
 import { noteStreamingText, stopStreamingHider } from './src/generation/streaming.js';
+import { captureStoppedTogetherReply, cleanStoppedTogetherReply } from './src/generation/stopped-together-reply.js';
 import { cancelGeneration } from './src/generation/engine.js';
 import { scenePulseInterceptor, noteStreamProgress, clearStallWatchdog } from './src/generation/interceptor.js';
-import { rebindInlineCtxForExpectedSwipe } from './src/generation/inline-ctx.js';
 import {
-    processTogetherExtraction, discardTogetherSceneBuild,
-    abortShortTogetherReply, isShortTogetherReply,
+    discardTogetherSceneBuild,
     handleTogetherSwipeChange, unlockAfterSwipeCancel,
 } from './src/generation/together-scene-build.js';
 import {
@@ -101,7 +97,6 @@ globalThis.scenePulseInterceptor = scenePulseInterceptor;
 
 // Invoked only after ST's explicit Clean confirmation (or opt-in on uninstall).
 export async function cleanScenePulseData() {
-    disposePersonaGuard();
     cancelGeneration();
     disposeSceneBuilds();
     clearStallWatchdog();
@@ -151,7 +146,6 @@ eventSource.on(event_types.APP_READY, async () => { try {
     try { await initI18n(); log('APP_READY: i18n ok'); } catch { /* degrade to English */ }
     createPanel(); log('APP_READY: panel ok');
     try { initSceneBuildUi(); log('APP_READY: scene-build UI ok'); } catch (e) { warn('SceneBuild UI:', e); }
-    void initPersonaGuard().catch(e => warn('Persona guard:', e));
     createSettings(); log('APP_READY: settings ok');
     // Register slash commands & macros
     try { registerSlashCommands(); log('APP_READY: slash commands ok'); } catch (e) { warn('Slash commands:', e); }
@@ -212,9 +206,33 @@ eventSource.on(event_types.APP_READY, async () => { try {
     }, 3000);
 } catch (e) { err('APP_READY:', e); } });
 
-eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, idx => {
+document.addEventListener('sp-metadata-confirmed', () => {
+    clearNormCache();
+    rememberChatForBranch();
+    if (!generating) void renderExisting();
+});
+async function confirmAndRenderMetadata(ctx = SillyTavern.getContext()) {
+    if (await confirmPendingMetadata(ctx) && SillyTavern.getContext().chatMetadata === ctx.chatMetadata) {
+        rememberChatForBranch(ctx);
+        void renderExisting();
+    }
+}
+
+if (event_types.ITEMIZED_PROMPTS_SAVED) {
+    eventSource.on(event_types.ITEMIZED_PROMPTS_SAVED, ({ chatId }) => {
+        const ctx = SillyTavern.getContext();
+        if (ctx.chatId === chatId) void confirmAndRenderMetadata(ctx);
+    });
+}
+// ST awaits this event after its normal user-message save and before
+// assembling the model request.
+eventSource.on(event_types.MESSAGE_SENT, () => confirmAndRenderMetadata());
+
+eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (idx, type) => {
+    if (type === 'first_message') return;
     const id=Number(idx);const message=SillyTavern.getContext().chat?.[id];
     if(message)_knownSwipeIds.set(id,Math.max(0,Number(message.swipe_id??0)||0));
+    if (cleanStoppedTogetherReply(id, type)) stopStreamingHider({ abort: true });
     onCharMsg(idx);
     try{reconcileSceneBuildUi()}catch{}
 });
@@ -426,93 +444,26 @@ function _wireAuthorityHandlersOnce() {
 _wireAuthorityHandlersOnce();
 setAuthorityReposition(_repositionAuthorityHandlers);
 
-// CRITICAL: Save chat the INSTANT generation ends, BEFORE other extensions
-// can trigger profile switches that cause CHAT_CHANGED → chat reload → message loss.
-eventSource.on(event_types.GENERATION_ENDED, async () => {
+eventSource.on(event_types.GENERATION_ENDED, () => {
     try { cleanupGenUI(); } catch {}
     clearThoughtLoading();
     try { clearStallWatchdog(); } catch {}
-    // Nested quiet ended while Together is still mid-flight — restore prompts.
-    try {
-        if (getSuspendDepth() > 0 && inlineGenStartMs > 0) restorePromptInjection();
-    } catch {}
-    const s = getSettings();
-    if (s.enabled && s.injectionMethod === 'inline' && !inlineExtractionDone && anyPanelsActive() && inlineGenStartMs > 0) {
-        const { chat } = SillyTavern.getContext();
-        let targetIdx = -1;
-        for (let i = chat.length - 1; i >= 0; i--) {
-            if (!chat[i].is_user) { targetIdx = i; break; }
-        }
-        if (targetIdx >= 0) {
-            const _inlineCtx=rebindInlineCtxForExpectedSwipe(inlineGenerationContext,targetIdx);
-            if(_inlineCtx&&(_inlineCtx.mesIdx!==targetIdx||getActiveSwipeId(targetIdx)!==_inlineCtx.swipeId)){
-                warn('GENERATION_ENDED: target swipe changed; discarding inline tracker for',targetIdx);
-                discardTogetherSceneBuild(_inlineCtx,'swipe-changed');
-                cancelSceneSourceTrace();
-                try { clearPromptInjection(getActivePromptInjectionRun()?.runId || null); } catch {}
-                setInlineGenerationContext(null);setInlineGenStartMs(0);spSetGenerating(false);
-                return;
-            }
-            log('GENERATION_ENDED: primary extraction attempt for message', targetIdx);
-            // Split BEFORE extract — extractInlineTracker strips tracker from mes.
-            const { extracted, replySplit, rawMes } = extractInlineTrackerWithReplySplit(targetIdx);
-            if (extracted) {
-                log('GENERATION_ENDED: primary extraction SUCCESS for message', targetIdx);
-                setInlineExtractionDone(true); setPendingInlineIdx(-1);
-                const _compTokens = replySplit.totalTokens || estimateTokens(rawMes);
-                const _elapsed = inlineGenStartMs > 0 ? ((Date.now() - inlineGenStartMs) / 1000) : 0;
-                setInlineGenStartMs(0);
-                genMeta.promptTokens = 0;
-                genMeta.completionTokens = _compTokens;
-                genMeta.elapsed = _elapsed;
-                await processTogetherExtraction(targetIdx, extracted, 'auto:together', _inlineCtx, {
-                    promptTokens: 0, completionTokens: _compTokens, elapsed: _elapsed,
-                    narrativeTokens: replySplit.narrativeTokens,
-                    trackerTokens: replySplit.trackerTokens,
-                    stopHider: true, unlockGen: true,
-                });
-                try { clearPromptInjection(getActivePromptInjectionRun()?.runId || null); } catch {}
-                setInlineGenerationContext(null);
-                log('GENERATION_ENDED: pipeline complete');
-                return;
-            } else if (isShortTogetherReply(rawMes)) {
-                log('GENERATION_ENDED: short/empty reply for message', targetIdx, '(' + rawMes.length + ' chars), aborting scene build');
-                abortShortTogetherReply(_inlineCtx, 'empty-reply');
-            } else {
-                const msgLen = rawMes.length;
-                log('GENERATION_ENDED: primary extraction failed for message', targetIdx, '(' + msgLen + ' chars), deferring to onCharMsg');
-                setPendingInlineIdx(targetIdx);
-                spSetGenerating(false);
-                stopStreamingHider();
-                // Keep extension prompts until onCharMsg / next run decides;
-                // metrics already committed after authority for footer.
-            }
-        } else {
-            log('GENERATION_ENDED: no assistant message found, aborting scene build');
-            abortShortTogetherReply(inlineGenerationContext, 'empty-reply');
-        }
-    } else {
-        // Foreign quiet / unrelated GENERATION_ENDED — do NOT clear our Together prompts.
-        spSetGenerating(false);
-        stopStreamingHider();
-        if (!(inlineGenStartMs > 0)) cancelSceneSourceTrace();
-    }
-    try { await ensureChatSaved(); log('GENERATION_ENDED: chat saved preemptively'); }
-    catch (e) { warn('GENERATION_ENDED save failed:', e); }
+    if (getSuspendDepth() > 0 && inlineGenStartMs > 0) restorePromptInjection();
+    // The rendered reply handler processes Together before ST serializes it.
 });
 
 // If user clicks ST's own stop button, cancel ScenePulse auto-recovery for
 // this turn. Together mode often has generating===false while ST streams the
 // narrative (only inlineGenStartMs is set), so we must mark cancel even then —
 // otherwise onCharMsg starts continuation/fallback on a truncated reply.
-// Keep inlineGenStartMs so a complete tracker JSON can still be extracted;
-// only auto-fallback / separate-after-message are skipped via cancelRequested.
-// Keep active source-trace until finish/discard, same as inlineGenStartMs.
+// The native stream finalizes its last tokens after Stop. Defer the text
+// cleanup to CHARACTER_MESSAGE_RENDERED so ST saves the clean reply once.
 eventSource.on(event_types.GENERATION_STOPPED, () => {
     try { clearStallWatchdog(); } catch {}
     const integrityAbort = getPromptAbortReason();
     const hadInline = inlineGenStartMs > 0 || pendingInlineIdx >= 0;
     const hadEngine = generating;
+    const hasStoppedTracker = hadInline && captureStoppedTogetherReply(inlineGenerationContext);
     setCancelRequested(true);
     discardTogetherSceneBuild(inlineGenerationContext, 'reply-stopped');
     try { cancelTogetherSceneBuilds(integrityAbort ? 'prompt-integrity' : 'reply-stopped'); } catch {}
@@ -528,7 +479,7 @@ eventSource.on(event_types.GENERATION_STOPPED, () => {
             ? 'ST generation_stopped — integrity abort ' + integrityAbort.code
             : 'ST generation_stopped — skip auto scene recovery for this turn');
         spSetGenerating(false);
-        try { stopStreamingHider({abort:true}); } catch {}
+        try { stopStreamingHider({ abort: !hasStoppedTracker }); } catch {}
         cleanupGenUI();
         if (hadInline || integrityAbort) {
             try { clearPromptInjection(getActivePromptInjectionRun()?.runId || null); } catch {}
@@ -551,17 +502,19 @@ eventSource.on(event_types.GENERATION_STOPPED, () => {
 });
 
 eventSource.on(event_types.CHAT_CHANGED, async () => {
+    observeChatMetadata();
+    const opened=SillyTavern.getContext();
+    refreshMetadataNotice();
     // Together streams do not set the Separate engine's generating flag.
     // Restore the old chat's Full ticket before any await or context reset.
     discardTogetherSceneBuild(inlineGenerationContext, 'chat-changed');
-    // Wipe old-chat scene-build ops before any await (ensureChatSaved / dynamic imports).
+    // Wipe old-chat scene-build ops before any await.
     try {
         const oldKey = _lastSceneBuildChatKey;
         if (oldKey) dismissSceneBuildsForChat(oldKey, 'chat-changed');
         _lastSceneBuildChatKey = currentChatKey();
         reconcileSceneBuildUi();
     } catch (e) { warn('CHAT_CHANGED scene-build:', e); }
-    try { await ensureChatSaved(); } catch (e) { warn('CHAT_CHANGED save:', e); }
     if (generating) cancelGeneration();
     try { clearPromptInjection(getActivePromptInjectionRun()?.runId || null); } catch {}
     clearPromptAbortReason();
@@ -580,7 +533,14 @@ eventSource.on(event_types.CHAT_CHANGED, async () => {
     set_cachedNormData(null);
     resetColorMap();
     invalidateSettingsCache();
-    if(_pendingActiveSwipeDeletion?.timer)clearTimeout(_pendingActiveSwipeDeletion.timer);
+    if (getSettings().enabled) {
+        await resumeMetadata(opened);
+        if (opened.chatMetadata!==SillyTavern.getContext().chatMetadata) return;
+        const verified=await verifyLoadedBranch(opened);
+        if (opened.chatMetadata!==SillyTavern.getContext().chatMetadata) return;
+        if (verified) rememberChatForBranch();
+        else globalThis.toastr?.warning?.(t('Branch verification failed. Reopen this chat before saving scenes.'),'ScenePulse');
+    }
     _pendingActiveSwipeDeletion=null;
     _rememberSwipeIds();
     setPrevLocation(''); setPrevTimePeriod('');
@@ -596,7 +556,7 @@ eventSource.on(event_types.CHAT_CHANGED, async () => {
     try { const { forceFullStateRefresh } = await import('./src/settings.js'); forceFullStateRefresh(); } catch {}
     try {
         const chatPanels=SillyTavern.getContext()?.chatMetadata?.scenepulse?.chatPanels;
-        if(Array.isArray(chatPanels))syncPinnedLibraryIntoChat(chatPanels,{save:true});
+        if(Array.isArray(chatPanels))syncPinnedLibraryIntoChat(chatPanels);
     } catch (e) { warn('CHAT_CHANGED pinned library:', e); }
     // v6.9.14: renderExisting → updatePanel now reads getActivePanels()
     // which returns the new chat's chatPanels automatically. No manual
@@ -612,6 +572,7 @@ eventSource.on(event_types.CHAT_CHANGED, async () => {
 if (event_types.MESSAGE_DELETED) {
     eventSource.on(event_types.MESSAGE_DELETED, (idx) => {
         log('MESSAGE_DELETED event, new chat length=', idx);
+        revalidatePendingMetadata();
         // Sync wipe: MESSAGE_DELETED reports new length, not deleted id — mid-chat
         // deletes shift mes ids, so probing chat[op.messageId] is unsafe.
         try { dismissSceneBuildsForChat(currentChatKey(), 'message-deleted'); } catch {}
@@ -622,23 +583,21 @@ if (event_types.MESSAGE_DELETED) {
 }
 if(event_types.MESSAGE_SWIPE_DELETED){
     eventSource.on(event_types.MESSAGE_SWIPE_DELETED,payload=>{
+        revalidatePendingMetadata();
         const id=Number(payload?.messageId);const deleted=Number(payload?.swipeId);
-        // Sync wipe before the optional 2s active-swipe reconciliation delay.
+        // Retire outstanding work before ST changes the active message.
         if(Number.isFinite(id)){
             try{dismissSceneBuildsForMessage(id,currentChatKey(),'swipe-deleted')}catch{}
         }
         const oldActive=_knownSwipeIds.get(id);
         const activeChanged=oldActive==null||oldActive===deleted;
         _knownSwipeIds.set(id,Math.max(0,Number(payload?.newSwipeId??0)||0));
-        if(activeChanged){
-            if(_pendingActiveSwipeDeletion?.timer)clearTimeout(_pendingActiveSwipeDeletion.timer);
-            const pending={payload,timer:null};
-            pending.timer=setTimeout(()=>{
-                if(_pendingActiveSwipeDeletion!==pending)return;
-                _pendingActiveSwipeDeletion=null;void spOnSwipeDeleted(payload,true);
-            },2000);
-            _pendingActiveSwipeDeletion=pending;
-        }else void spOnSwipeDeleted(payload,false);
+        // ST 1.19.1 removes the slot first. For an active deletion the
+        // replacement text and dates become available at MESSAGE_SWIPED.
+        const ctx = SillyTavern.getContext();
+        _pendingActiveSwipeDeletion = activeChanged
+            ? { payload, header: ctx.chatMetadata, row: ctx.chat?.[id] } : null;
+        if (!activeChanged) void spOnSwipeDeleted(payload, false);
     });
 }
 // Also catch swipe/edit which may renumber messages
@@ -656,9 +615,15 @@ if (event_types.MESSAGE_SWIPED) {
         const prevSwipe=_knownSwipeIds.has(id)?_knownSwipeIds.get(id):null;
         const swipeId=Math.max(0,Number(message?.swipe_id??0)||0);
         if(message)_knownSwipeIds.set(id,swipeId);
+        if (message && prevSwipe !== swipeId) revalidatePendingMetadata();
         if(_pendingActiveSwipeDeletion&&Number(_pendingActiveSwipeDeletion.payload?.messageId)===id){
-            const pending=_pendingActiveSwipeDeletion;_pendingActiveSwipeDeletion=null;clearTimeout(pending.timer);
-            void spOnSwipeDeleted(pending.payload,true);return;
+            const pending = _pendingActiveSwipeDeletion;
+            _pendingActiveSwipeDeletion = null;
+            if (message && pending.row === message && pending.header === SillyTavern.getContext().chatMetadata
+                && swipeId === Number(pending.payload.newSwipeId)) {
+                void spOnSwipeDeleted(pending.payload, true);
+                return;
+            }
         }
         void onMessageSwiped(id);
         try{

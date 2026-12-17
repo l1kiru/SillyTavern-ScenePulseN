@@ -1,15 +1,15 @@
+import { captureMetadataWrite, getMetadataWriteNotice, saveEditedMetadata } from './chat-metadata-write.js';
 // src/slash-commands.js — ScenePulse Slash Command Registration
 // Registers /sp command with subcommands: status, regen, clear, toggle, export, debug
 
 import { log, warn } from './logger.js';
 import { t } from './i18n.js';
 import { spConfirm } from './utils.js';
-import { captureTrackerStructure, getSettings, saveSettings, getLatestSnapshot, getTrackerData, clearAllSnapshots, anyPanelsActive, forceFullStateRefresh, clearForceFullState, reconcileTrackerStructureChange, buildProfileView, canGenerateScene, getLastAssistantMessageIndex, getResolvedConnectionProfileId } from './settings.js';
+import { captureTrackerStructure, getSettings, saveSettings, getLatestSnapshot, getTrackerData, getExportableSnapshots, clearAllSnapshots, anyPanelsActive, forceFullStateRefresh, clearForceFullState, reconcileTrackerStructureChange, buildProfileView, canGenerateScene, getLastAssistantMessageIndex, getResolvedConnectionProfileId } from './settings.js';
 import { getActiveProfile, setActiveProfile } from './profiles.js';
-import { normalizeTracker, clearNormCache } from './normalize.js';
+import { normalizeTracker } from './normalize.js';
 import { generating } from './state.js';
 import { BUILTIN_PANELS, DEFAULTS, VERSION, normalizeParallelMaxConcurrent } from './constants.js';
-import { renderEmptyState } from './ui/empty-state.js';
 
 let _registered = false;
 
@@ -285,6 +285,7 @@ function _spStatus() {
         `Mode: ${s.injectionMethod || 'inline'}${s.deltaMode ? ' (delta)' : ''} | Language: ${s.language || 'English'}`,
         `Parallel requests: ${s.parallelFullGeneration === true ? 'ON' : 'OFF'} x${normalizeParallelMaxConcurrent(s.parallelMaxConcurrent)}`,
         `Profile: ${ap?.name || '(none)'}${ap?.systemPrompt || ap?.schema ? ' (custom)' : ''}`,
+        getMetadataWriteNotice(),
         `Snapshots: ${snapCount} | Generating: ${generating ? 'Yes' : 'No'}`,
         '',
         `Time: ${norm.time || '?'} | Date: ${norm.date || '?'}`,
@@ -346,7 +347,7 @@ async function _spRegen(args, value) {
         showPanel();
         const el = document.querySelector(`.mes[mesid="${mesIdx}"]`);
         if (el) addMesButton(el);
-        return `Tracker ${partKey ? `(${partKey}) ` : ''}regenerated for message #${mesIdx}.`;
+        return getMetadataWriteNotice();
     }
     return 'Generation failed — check SP debug log.';
 }
@@ -392,7 +393,7 @@ async function _spRefresh() {
         showPanel();
         const el = document.querySelector(`.mes[mesid="${mesIdx}"]`);
         if (el) addMesButton(el);
-        return `Full-state refresh complete for message #${mesIdx}. Delta counter reset to 0.`;
+        return getMetadataWriteNotice();
     }
     return 'Full-state refresh failed — check SP debug log.';
 }
@@ -402,27 +403,11 @@ async function _spClear() {
     const data = getTrackerData();
     const count = Object.keys(data.snapshots || {}).length;
     if (!count) return 'No tracker data to clear.';
+    const ticket = captureMetadataWrite();
     if (!await spConfirm(t('Clear Data'), t('Remove all tracker snapshots from this chat?') + ` (${count} snapshots)`)) return 'Cancelled.';
 
-    clearAllSnapshots();
-    clearNormCache();
-    try { SillyTavern.getContext().saveMetadata(); } catch (e) { warn('sp-clear save:', e); }
-
-    // Clear panel
-    try {
-        renderEmptyState();
-        import('./ui/timeline.js').then(m => m.renderTimeline?.()).catch(() => {});
-    } catch {}
-
-    // Clear thoughts panel
-    try {
-        const tp = document.getElementById('sp-thought-panel');
-        if (tp) { tp.classList.remove('sp-tp-visible'); const tpb = document.getElementById('sp-tp-body'); if (tpb) tpb.innerHTML = ''; }
-        document.querySelectorAll('.sp-thoughts').forEach(el => el.remove());
-    } catch {}
-
-    log('Slash command: /sp clear —', count, 'snapshots removed');
-    return `Cleared ${count} snapshots from tracker data.`;
+    if (!await clearAllSnapshots(ticket)) return t('ScenePulse could not prepare the clear.');
+    return getMetadataWriteNotice();
 }
 
 // ── /sp toggle ──
@@ -484,7 +469,7 @@ function _spToggle(args, value) {
             const previous=captureTrackerStructure();
             target.enabled = target.enabled === false ? true : false;
             reconcileTrackerStructureChange(previous);
-            try { SillyTavern.getContext().saveMetadata(); } catch {}
+            void saveEditedMetadata();
             try {
                 const snap = getLatestSnapshot();
                 if (snap) {
@@ -508,8 +493,7 @@ function _spToggle(args, value) {
 
 // ── /sp export ──
 function _spExport() {
-    const data = getTrackerData();
-    const snapshots = data.snapshots || {};
+    const snapshots = getExportableSnapshots();
     const count = Object.keys(snapshots).length;
     if (!count) return 'No tracker data to export.';
 

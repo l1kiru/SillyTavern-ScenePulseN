@@ -1,8 +1,9 @@
+import { installChatDisk } from './helpers/chat-disk.mjs';
+import { applyPendingMetadata } from '../src/chat-metadata-write.js';
 // A malformed provider response on a new swipe must not break the retry.
 
 let providerCalls = 0;
 let worldInfoCalls = 0;
-let metadataSaves = 0;
 let stopGenerationCalls = 0;
 const validTracker={
     time:'10:00:00',date:'07/21/2026 (Tuesday)',elapsed:'1m (conversation)',location:'Hall > Manor',weather:'Clear',temperature:'22°C — mild',
@@ -31,9 +32,10 @@ const ctx = {
         : JSON.stringify(validTracker),
     stopGeneration() { stopGenerationCalls++; return true; },
     getWorldInfoPrompt: async () => { worldInfoCalls++; throw new Error('ScenePulse must not scan World Info'); },
-    saveMetadata() { metadataSaves++; }, saveSettingsDebounced() {},
+    saveSettingsDebounced() {},
 };
 
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 globalThis.toastr = { error() {}, warning() {}, info() {}, success() {} };
@@ -66,6 +68,12 @@ function eq(name, actual, expected) {
 
 console.log('\n── Engine parse-failure ownership ──');
 const result = await generateTracker(1);
+const firstTiming=getBuildTimings().slice(-1)[0];
+eq('a valid model response still awaits native save', firstTiming?.status, 'pending_save');
+eq('pending result stays out of active memory', getSnapshotFor(1, 1), null);
+eq('retry does not force its own save', disk.header.scenepulse.snapshots[1], undefined);
+await disk.nativeSave();
+eq('confirmed save finalizes timing',firstTiming.status,'ok');
 const failure = getLastExtractionFailure();
 eq('malformed first response reaches retry', providerCalls, 2);
 eq('tracker generation does not scan World Info', worldInfoCalls, 0);
@@ -73,18 +81,20 @@ eq('retry creates the new swipe scene', result?.sceneSummary, 'Second swipe scen
 eq('successful retry clears the error', failure, null);
 eq('new thought belongs to active swipe', getSnapshotFor(1, 1)?.characters?.[0]?.innerThought, 'This answer feels different.');
 eq('first swipe does not borrow the new thought', getSnapshotFor(1, 0), null);
-const firstTiming=getBuildTimings().slice(-1)[0];
-eq('successful build timing is recorded', firstTiming?.status, 'ok');
 eq('timing records both provider attempts', firstTiming?.attempts?.length, 2);
 eq('first malformed attempt is classified', firstTiming?.attempts?.[0]?.status, 'parse_failed');
 eq('second attempt is accepted', firstTiming?.attempts?.[1]?.status, 'ok');
 eq('snapshot persists the same generation id', getSnapshotFor(1, 1)?._spMeta?.timing?.generationId, firstTiming?.generationId);
+const persistedTiming = disk.header.scenepulse.swipeSnapshots[1][1]._spMeta.timing;
+eq('reopened JSONL contains the same generation id', persistedTiming?.generationId, firstTiming?.generationId);
+eq('reopened JSONL omits internal chat key', Object.hasOwn(persistedTiming || {}, 'chatKey'), false);
 eq('snapshot timing omits internal chat key', Object.hasOwn(getSnapshotFor(1, 1)?._spMeta?.timing||{},'chatKey'), false);
 
 ctx.chat.push(
     {is_user:true,mes:'Try native mode'},
     {is_user:false,mes:'Native answer',swipe_id:0,swipes:['Native answer']},
 );
+disk.commit();
 ctx.extensionSettings.scenepulse.promptMode='native';
 const schemaAttempts=[];
 ctx.generateRawData=async args=>{
@@ -92,6 +102,8 @@ ctx.generateRawData=async args=>{
     return schemaAttempts.length===1?'{}':JSON.stringify({...validTracker,sceneSummary:'Native fallback scene'});
 };
 const nativeFallback=await generateTracker(3);
+await disk.nativeSave();
+eq('confirmed save finalizes timing',firstTiming.status,'ok');
 eq('native empty object is retried',schemaAttempts.length,2);
 eq('native retry falls back to JSON-only mode',JSON.stringify(schemaAttempts),JSON.stringify([true,false]));
 eq('JSON-only fallback is persisted',nativeFallback?.sceneSummary,'Native fallback scene');
@@ -100,6 +112,7 @@ ctx.chat.push(
     {is_user:true,mes:'Cancel the retry'},
     {is_user:false,mes:'Answer before cancellation',swipe_id:0,swipes:['Answer before cancellation']},
 );
+disk.commit();
 ctx.extensionSettings.scenepulse.promptMode='json';
 ctx.extensionSettings.scenepulse.maxRetries=2;
 providerCalls=0;
@@ -115,6 +128,7 @@ ctx.chat.push(
     {is_user:true,mes:'Build this scene in parallel'},
     {is_user:false,mes:'Parallel answer',swipe_id:0,swipes:['Parallel answer']},
 );
+disk.commit();
 ctx.extensionSettings.scenepulse.parallelFullGeneration=true;
 ctx.extensionSettings.scenepulse.injectionMethod='separate';
 ctx.extensionSettings.scenepulse.deltaMode=false;
@@ -138,14 +152,17 @@ ctx.ConnectionManagerRequestService={
     },
 };
 const legacyCallsBeforeParallel=providerCalls;
-const metadataSavesBeforeParallel=metadataSaves;
 const parallelResult=await generateTracker(7);
+eq('no intermediate lane saved message 7', disk.header.scenepulse.snapshots[7], undefined);
+await disk.nativeSave();
+eq('confirmed save finalizes timing',firstTiming.status,'ok');
 eq('parallel full uses core + character + global lanes',JSON.stringify(profileLanes),JSON.stringify(['core','characters-0','global']));
 eq('parallel full does not call legacy generation transport',providerCalls,legacyCallsBeforeParallel);
 eq('parallel full result reaches normal postprocess',parallelResult?.sceneSummary,'Parallel full scene');
-eq('parallel lanes produce exactly one final metadata save',metadataSaves-metadataSavesBeforeParallel,1);
+eq('parallel lanes yield one confirmed snapshot',Object.keys(disk.header.scenepulse.swipeSnapshots[7]).length,1);
 eq('parallel full metadata is persisted once on the final snapshot',getSnapshotFor(7,0)?._spMeta?.parallel?.mode,'parallel-full');
 eq('parallel build timing identifies profile-bound transport',getSnapshotFor(7,0)?._spMeta?.timing?.transport,'profile-bound-parallel');
+eq('saved JSONL identifies profile-bound transport',disk.header.scenepulse.swipeSnapshots[7][0]._spMeta.timing?.transport,'profile-bound-parallel');
 const parallelTiming=getBuildTimings().slice(-1)[0];
 eq('parallel build timing exposes lane count',parallelTiming?.laneCount,3);
 eq('parallel build timing exposes the measured lane wall',Object.hasOwn(parallelTiming||{},'laneWallMs'),true);
@@ -156,6 +173,7 @@ ctx.chat.push(
     {is_user:true,mes:'Cancel parallel build'},
     {is_user:false,mes:'Parallel answer before stop',swipe_id:0,swipes:['Parallel answer before stop']},
 );
+disk.commit();
 const parallelChildSignals=[];
 ctx.ConnectionManagerRequestService.sendRequest=async(_profileId,messages,_maxTokens,custom)=>{
     const prompt=messages.find(message=>message?.role==='user')?.content||'';
@@ -180,12 +198,14 @@ eq('manual Stop cancels the parallel parent build',cancelledParallelResult,null)
 eq('manual Stop reaches every started profile-bound child',parallelChildSignals.length>0&&parallelChildSignals.every(signal=>signal.aborted),true);
 eq('parallel Stop does not call global SillyTavern stopGeneration',stopGenerationCalls,stopCallsBeforeParallelCancel);
 eq('cancelled parallel build writes no snapshot',getSnapshotFor(9,0),null);
-eq('cancelled parallel build performs no metadata save',metadataSaves-metadataSavesBeforeParallel,1);
+eq('cancelled parallel build performs no metadata save',disk.forced,0);
+eq('cancelled parallel build leaves no pending state',await applyPendingMetadata(ctx),false);
 
 ctx.chat.push(
     {is_user:true,mes:'Fail one parallel lane'},
     {is_user:false,mes:'Parallel answer with one bad lane',swipe_id:0,swipes:['Parallel answer with one bad lane']},
 );
+disk.commit();
 ctx.extensionSettings.scenepulse.maxRetries=0;
 ctx.ConnectionManagerRequestService.sendRequest=async(_profileId,messages)=>{
     const prompt=messages.find(message=>message?.role==='user')?.content||'';
@@ -195,18 +215,21 @@ ctx.ConnectionManagerRequestService.sendRequest=async(_profileId,messages)=>{
     return{content:'{}'};
 };
 const legacyCallsBeforeLaneFailure=providerCalls;
-const metadataSavesBeforeLaneFailure=metadataSaves;
 const failedParallel=await generateTracker(11);
+eq('no intermediate lane saved message 11', disk.header.scenepulse.snapshots[11], undefined);
+await disk.nativeSave();
+eq('confirmed save finalizes timing',firstTiming.status,'ok');
 eq('failed global lane still commits when previous state can fill it',!!failedParallel,true);
 eq('failed parallel build does not fall back to legacy monolith',providerCalls,legacyCallsBeforeLaneFailure);
 eq('partial parallel snapshot is saved',!!getSnapshotFor(11,0),true);
-eq('partial parallel build performs one metadata save',metadataSaves,metadataSavesBeforeLaneFailure+1);
+eq('partial parallel build commits a partial snapshot',disk.header.scenepulse.snapshots[11]._spMeta.parallel.partial,true);
 eq('partial meta is stamped',!!failedParallel?._spMeta?.parallel?.partial,true);
 
 ctx.chat.push(
     {is_user:true,mes:'A calm social scene after an old injury'},
     {is_user:false,mes:'Alice keeps talking',swipe_id:0,swipes:['Alice keeps talking']},
 );
+disk.commit();
 ctx.chatMetadata.scenepulse.chatPanels=[
     {
         id:'cp_social',name:'Social state',scope:'global',enabled:true,
@@ -249,14 +272,17 @@ ctx.ConnectionManagerRequestService.sendRequest=async(_profileId,messages,_maxTo
 };
 ctx.extensionSettings.scenepulse.promptMode='native';
 ctx.chatMetadata.scenepulse.panelActivationStrategy='automatic';
-const metadataSavesBeforeDynamic=metadataSaves;
+disk.commit();
 const dynamicResult=await generateTracker(13);
+eq('no intermediate lane saved message 13', disk.header.scenepulse.snapshots[13], undefined);
+await disk.nativeSave();
+eq('confirmed save finalizes timing',firstTiming.status,'ok');
 eq('router activates matching custom panel on the same build',dynamicResult?.social_state,'Friendly');
 eq('inactive character panel state survives the full build',dynamicResult?.characters?.[0]?.injury_state,'Bandaged');
 eq('activation metadata is persisted on the final snapshot',JSON.stringify(dynamicResult?._spMeta?.panelActivation?.activePanelIds),JSON.stringify(['cp_social']));
 eq('activation timing stores canonical scene tags',JSON.stringify(dynamicResult?._spMeta?.timing?.activeTags),JSON.stringify(['social']));
 eq('inactive character field is absent from request schema',Object.hasOwn(dynamicSchemas.get('characters-0')?.value?.properties?.characters?.items?.properties||{},'injury_state'),false);
-eq('dynamic parallel build performs exactly one final metadata save',metadataSaves-metadataSavesBeforeDynamic,1);
+eq('dynamic parallel build persists its global panel',disk.header.scenepulse.snapshots[13].social_state,'Friendly');
 eq('Router test mutates the live profile after the frozen capture',liveProfileMutated,true);
 eq('profile edits during Router do not leak into frozen heavy prompts',dynamicHeavyPrompts.some(prompt=>prompt.includes(liveProfileMutation)),false);
 
@@ -264,6 +290,7 @@ ctx.chat.push(
     {is_user:true,mes:'Use manual panel selection'},
     {is_user:false,mes:'Alice reports every configured panel',swipe_id:0,swipes:['Alice reports every configured panel']},
 );
+disk.commit();
 ctx.chatMetadata.scenepulse.panelActivationStrategy='manual';
 const manualSchemas=new Map();
 ctx.ConnectionManagerRequestService.sendRequest=async(_profileId,messages,_maxTokens,_custom,override)=>{
@@ -281,13 +308,16 @@ ctx.ConnectionManagerRequestService.sendRequest=async(_profileId,messages,_maxTo
         social_state:'Updated manually',
     })};
 };
-const metadataSavesBeforeManual=metadataSaves;
+disk.commit();
 const manualResult=await generateTracker(15);
+eq('no intermediate lane saved message 15', disk.header.scenepulse.snapshots[15], undefined);
+await disk.nativeSave();
+eq('confirmed save finalizes timing',firstTiming.status,'ok');
 eq('manual strategy regenerates an enabled auto global panel',manualResult?.social_state,'Updated manually');
 eq('manual strategy regenerates an enabled auto character panel',manualResult?.characters?.[0]?.injury_state,'Checked manually');
 eq('manual strategy skips Router-only schema fields',Object.hasOwn(manualSchemas.get('core')?.value?.properties||{},'sceneTags'),false);
 eq('manual strategy preserves the last automatic decision for a later switch back',JSON.stringify(manualResult?._spMeta?.panelActivation?.activeTags),JSON.stringify(['social']));
-eq('manual strategy still performs exactly one final metadata save',metadataSaves-metadataSavesBeforeManual,1);
+eq('manual strategy persists its global panel',disk.header.scenepulse.snapshots[15].social_state,'Updated manually');
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} ${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

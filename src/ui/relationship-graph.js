@@ -150,7 +150,7 @@ function _fingerprint(snapshot) {
     parts.sort();
     // Simple djb2 hash of the joined string — collision-resistant enough
     // for cache key purposes at typical chat sizes.
-    const joined = parts.join(';');
+    const joined = JSON.stringify([snapshot._spMeta?.sourceFingerprint,snapshot._spMeta?.branchOrigin,parts]);
     let h = 5381;
     for (let i = 0; i < joined.length; i++) {
         h = ((h << 5) + h + joined.charCodeAt(i)) | 0;
@@ -158,37 +158,21 @@ function _fingerprint(snapshot) {
     return (h >>> 0).toString(36);
 }
 
-// ── Cache ───────────────────────────────────────────────────────────────
-// The cache lives in chatMetadata.scenepulse.relationshipGraph — persists
-// per-chat, so different chats each have their own graph. Cleared when
-// the user clicks "Regenerate" or when the fingerprint changes.
+// This derivative can be regenerated. Reading or clearing it need not
+// save the chat, and a branch cannot inherit its parent's cached graph.
+const graphCache = new WeakMap();
+
 function _getCache() {
-    try {
-        const m = SillyTavern.getContext().chatMetadata;
-        if (!m || !m.scenepulse) return null;
-        return m.scenepulse.relationshipGraph || null;
-    } catch { return null; }
+    return graphCache.get(SillyTavern.getContext().chatMetadata) ?? null;
 }
 
 function _setCache(cache) {
-    try {
-        const m = SillyTavern.getContext().chatMetadata;
-        if (!m) return;
-        if (!m.scenepulse) m.scenepulse = { snapshots: {} };
-        m.scenepulse.relationshipGraph = cache;
-        SillyTavern.getContext().saveMetadata();
-    } catch (e) { warn('relationship-graph: cache save failed:', e?.message); }
+    const header = SillyTavern.getContext().chatMetadata;
+    if (header) graphCache.set(header, cache);
 }
 
 export function clearCache() {
-    try {
-        const m = SillyTavern.getContext().chatMetadata;
-        if (m?.scenepulse?.relationshipGraph) {
-            delete m.scenepulse.relationshipGraph;
-            SillyTavern.getContext().saveMetadata();
-            log('relationship-graph: cache cleared');
-        }
-    } catch (e) { warn('relationship-graph: cache clear failed:', e?.message); }
+    graphCache.delete(SillyTavern.getContext().chatMetadata);
 }
 
 // v6.8.41: Read the full cached graph (edges + organizations). Returns
@@ -657,7 +641,9 @@ function _parseGraph(raw, validNames, userName) {
 // and writes it to the cache. Throws on hard failures so the UI can show
 // an error state.
 export async function generateGraph() {
+    const header=SillyTavern.getContext().chatMetadata;
     const snap = getLatestSnapshot();
+    const fingerprint=_fingerprint(snap);
     if (!snap) throw new Error('No snapshot available');
     const characters = Array.isArray(snap.characters) ? snap.characters : [];
     if (characters.length < 2) {
@@ -706,6 +692,8 @@ export async function generateGraph() {
         throw e;
     }
 
+    if (header!==SillyTavern.getContext().chatMetadata || fingerprint!==_fingerprint(getLatestSnapshot()))
+        throw new Error('Scene changed during graph generation');
     const validNames = characters.map(c => c.name).filter(Boolean);
     const { edges, organizations } = _parseGraph(raw, validNames, userName);
     log('relationship-graph: parsed', edges.length, 'edges and', organizations.length, 'organizations from response');

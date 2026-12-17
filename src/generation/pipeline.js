@@ -9,7 +9,7 @@ import {
     setLastDeltaSavings, _lastDeltaSavings, setLastExtractionFailure,
     getActivePromptInjectionRun, getLastPromptInjectionMetrics,
 } from '../state.js';
-import { getSettings, getActiveSchema, getPrevSnapshot, getActiveSwipeId, saveSnapshot, ensureChatSaved, shouldUseDelta, hasStaleSnapshotBefore, sanitizeCharacterCustomFields, getActivePanels, getPanelActivationStrategy, buildProfileView } from '../settings.js';
+import { getSettings, getActiveSchema, getPrevSnapshot, getActiveSwipeId, saveSnapshot, stageSnapshot, getSnapshotEntryForMessage, shouldUseDelta, hasStaleSnapshotBefore, sanitizeCharacterCustomFields, getActivePanels, getPanelActivationStrategy, buildProfileView } from '../settings.js';
 import { getActiveProfile } from '../profiles.js';
 import { hasAutomaticPanels } from '../panel-activation-policy.js';
 import { preserveInactivePanelState, resolvePanelActivation } from './panel-activation.js';
@@ -252,13 +252,24 @@ export async function processExtraction(mesIdx, extracted, source, opts = {}) {
         warn('Pipeline: scene build not current before save; discarding', mesIdx, sceneOpId);
         return null;
     }
-    saveSnapshot(mesIdx, norm, targetSwipeId,{customFieldSpecs:opts.frozenCharacterCustomFieldSpecs});
+    if (source === 'auto:together') {
+        if (!stageSnapshot(mesIdx, norm, targetSwipeId, { customFieldSpecs: opts.frozenCharacterCustomFieldSpecs, native:true })) return null;
+    } else if (!await saveSnapshot(mesIdx, norm, targetSwipeId, {
+        customFieldSpecs: opts.frozenCharacterCustomFieldSpecs,
+        ticket: opts.metadataTicket, repair: opts.repair,
+        validate: () => !opts.owner || validateOperationOwner(opts.owner).valid,
+    })) {
+        return null;
+    }
     setLastExtractionFailure(null);
 
     // Update panel
     // Presentation failure must not invalidate a saved extraction or trigger recovery.
     try {
-        updatePanel(norm);
+        // Native Together stores a copy with the final swipe provenance.
+        // Use that snapshot for the editable view as well.
+        const saved = source === 'auto:together' ? getSnapshotEntryForMessage(mesIdx)?.snapshot : null;
+        updatePanel(saved ? normalizeTracker(saved, { schema: requestSchema }) : norm);
         spPostGenShow();
     } catch (e) { warn('Pipeline: snapshot saved, panel update failed:', e?.message || e); }
 
@@ -268,14 +279,6 @@ export async function processExtraction(mesIdx, extracted, source, opts = {}) {
     // Add message button
     const el = document.querySelector(`.mes[mesid="${mesIdx}"]`);
     if (el) addMesButton(el);
-
-    // Save chat
-    try {
-        await ensureChatSaved();
-        log('Pipeline: chat saved for mesIdx=', mesIdx);
-    } catch (e) {
-        log('Pipeline: chat save failed:', e?.message);
-    }
 
     return norm;
 }

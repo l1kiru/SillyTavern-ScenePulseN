@@ -1,11 +1,12 @@
+import { pendingScene, waitForSavedReply, flushMetadata, captureMetadataWrite, isMetadataWriteCurrent } from '../chat-metadata-write.js';
 import { estimateTokens } from '../token-count.js';
 // src/ui/message.js — Message Integration (per-message buttons, onCharMsg, renderExisting)
 import { log, warn, err } from '../logger.js';
 import { t } from '../i18n.js';
 import { MES_ICON_SVG } from '../constants.js';
-import { SP_MARKER_START, extractInlineTracker, extractInlineTrackerWithReplySplit } from '../generation/extraction.js';
+import { SP_MARKER_START, extractInlineTrackerWithReplySplit } from '../generation/extraction.js';
 import { getSettings } from '../settings.js';
-import { getTrackerData, getLatestSnapshotEntry, getSnapshotEntryForMessage, getTrustedSnapshotFor, getActiveSwipeId, getPrevSnapshot, reconcileSnapshotsAfterChatMutation, sanitizeCharacterCustomFields, saveSnapshot, resolveScrubMesIdx } from '../settings.js';
+import { getTrackerData, getLatestSnapshotEntry, getSnapshotEntryForMessage, getTrustedSnapshotFor, getActiveSwipeId, getPrevSnapshot, reconcileSnapshotsAfterChatMutation, resolveScrubMesIdx } from '../settings.js';
 import { normalizeTracker } from '../normalize.js';
 import {
     generating, genNonce, setLastGenSource,
@@ -22,11 +23,10 @@ import { clearPromptInjection } from '../generation/prompt-injection.js';
 import { continuationReprompt } from '../generation/engine.js';
 import { getSceneBuild, getSceneBuildForTarget, isOperationCurrent } from '../generation/scene-build-controller.js';
 import { stopStreamingHider } from '../generation/streaming.js';
-import { processExtraction } from '../generation/pipeline.js';
 import { processTogetherExtraction, discardTogetherSceneBuild, abortShortTogetherReply, isShortTogetherReply } from '../generation/together-scene-build.js';
 import { rebindInlineCtxForExpectedSwipe } from '../generation/inline-ctx.js';
 import { cancelSceneSourceTrace, finishSceneSourceTrace } from '../scene-source-trace.js';
-import { ensureChatSaved, anyPanelsActive } from '../settings.js';
+import { anyPanelsActive } from '../settings.js';
 import { spAutoShow, spPostGenShow, spSetGenerating } from './mobile.js';
 import { showLoadingOverlay, clearLoadingOverlay, showStopButton, hideStopButton, startElapsedTimer, stopElapsedTimer, showThoughtLoading, showChatBanner, clearThoughtLoading, clearInlineWaitBanner } from './loading.js';
 import { updatePanel } from './update-panel.js';
@@ -36,7 +36,6 @@ import { renderTimeline } from './timeline.js';
 import { captureOperationOwner, currentChatKey, validateOperationOwner } from '../message-fingerprint.js';
 import { renderEmptyState } from './empty-state.js';
 import { runManualSceneBuild, reconcileSceneBuildUi } from './scene-build-ui.js';
-import { runSceneBuild } from '../generation/scene-build-runner.js';
 
 /** Prefer this message+swipe snapshot after manual gen fails — never a foreign latest. */
 function restorePanelAfterManualFail(mesIdx){
@@ -53,7 +52,6 @@ async function _refreshAfterChatMutation(summary,label){
     spSetGenerating(false);
     try{renderTimeline()}catch(e){warn(label+' timeline:',e)}
     await renderExisting();
-    try{await ensureChatSaved()}catch(e){warn(label+' save:',e)}
 }
 
 let _chatMutationQueue=Promise.resolve();
@@ -73,11 +71,14 @@ export function spOnMessageDeleted(){
 }
 
 export function spOnSwipeDeleted(payload,activeChanged){
+    // ST saves as soon as the native deletion events finish. Only UI
+    // rendering may wait for an earlier operation or an animation.
+    const header = SillyTavern.getContext().chatMetadata;
+    const summary = reconcileSnapshotsAfterChatMutation({
+        type: 'swipe-delete', messageId: payload.messageId, swipeId: payload.swipeId, activeChanged,
+    });
     return _queueChatMutation(async()=>{
-        // Scene-build wipe is sync in index.js MESSAGE_SWIPE_DELETED (before this queue).
-        const summary=reconcileSnapshotsAfterChatMutation({
-            type:'swipe-delete',messageId:payload?.messageId,swipeId:payload?.swipeId,activeChanged
-        });
+        if (header !== SillyTavern.getContext().chatMetadata) return;
         await _refreshAfterChatMutation(summary,'Swipe deletion');
         reconcileSceneBuildUi();
     });
@@ -146,11 +147,13 @@ async function handleCharMsg(idx){
     // ── INLINE/TOGETHER MODE: Extract tracker from AI response ──
     if(s.injectionMethod==='inline'){
         const _inlineCtx=rebindInlineCtxForExpectedSwipe(inlineGenerationContext,idx);
+        if (!_inlineCtx || shouldSkipAutoSceneRecovery() || !isMetadataWriteCurrent(_inlineCtx.metadataTicket)) return;
+        if (_inlineCtx.owner && !validateOperationOwner(_inlineCtx.owner).valid) return;
         let continuationPipelineRejected=false;
         // The loader cancels this operation, not the global ST generation.
         // Keep recovery tied to its owner even after the cancelled stub is removed.
         const recoveryStopped=()=>{
-            if(shouldSkipAutoSceneRecovery())return true;
+            if(shouldSkipAutoSceneRecovery() || !isMetadataWriteCurrent(_inlineCtx.metadataTicket))return true;
             const opId=_inlineCtx?.sceneBuildOperationId;
             if(!opId||isOperationCurrent(opId))return false;
             const op=getSceneBuild(opId);
@@ -168,9 +171,9 @@ async function handleCharMsg(idx){
             setInlineGenerationContext(null);setInlineGenStartMs(0);spSetGenerating(false);
             return;
         }
-        // If GENERATION_ENDED already extracted successfully, skip
+        // The host can render the same completed reply twice.
         if(inlineExtractionDone){
-            log('onCharMsg [inline]: extraction already complete (via GENERATION_ENDED), skipping');
+            log('onCharMsg [inline]: extraction already complete, skipping');
             return;
         }
         // Guard: only extract when ScenePulse actually injected a prompt.
@@ -179,12 +182,11 @@ async function handleCharMsg(idx){
             log('onCharMsg [inline]: skipping — ScenePulse did not inject into this generation cycle (inlineGenStartMs=0)');
             return;
         }
-        // FALLBACK: GENERATION_ENDED didn't extract (timing / long reply without tracker).
+        // A valid Together tracker can stay in the native reply save.
         // Remove waiting indicators
         clearInlineWaitBanner();
         clearThoughtLoading();
         setPendingInlineIdx(idx);
-        log('onCharMsg [inline]: GENERATION_ENDED missed, retrying as fallback');
         // Always split BEFORE extract (extract strips tracker from mes).
         let { extracted, replySplit, rawMes } = extractInlineTrackerWithReplySplit(idx);
         if (!extracted && isShortTogetherReply(rawMes)) {
@@ -314,6 +316,7 @@ async function handleCharMsg(idx){
                             profile:fbProfile,
                             preset:fbPreset,
                             sceneSourceTrace:sourceTrace,
+                            metadataTicket:_inlineCtx.metadataTicket,
                         });
                         if(result){
                             const norm=normalizeTracker(result);
@@ -368,16 +371,23 @@ async function handleCharMsg(idx){
             log('onCharMsg [separate]: skipping auto-gen — user stopped generation');
             return;
         }
-        // CRITICAL: Save the chat to disk FIRST, then wait for ST to finish all post-save hooks.
-        // withProfileAndPreset triggers connection_profile_loaded -> CHAT_CHANGED -> chat reload.
-        // If the message isn't saved to disk yet, it gets lost in the reload.
+        // Let ST finish its normal save before requesting a separate tracker.
         const useBoundParallel=s.parallelFullGeneration===true&&s.injectionMethod==='separate';
-        log('onCharMsg: saving chat'+(useBoundParallel?' before auto-gen...':' and waiting 4s before auto-gen...'));
+        log('onCharMsg: waiting for the native save before auto-gen');
         setLastGenSource('auto:separate');
         const scheduledSwipeId=getActiveSwipeId(idx);
         const scheduledOwner=captureOperationOwner(idx,scheduledSwipeId);
-        await ensureChatSaved();
-        if(!useBoundParallel)await new Promise(r=>setTimeout(r,4000));
+        const metadataTicket = captureMetadataWrite();
+        if (!useBoundParallel) await new Promise(r=>setTimeout(r,0));
+        if (!isMetadataWriteCurrent(metadataTicket)) return;
+        if (pendingScene() && (!await flushMetadata() || pendingScene())) {
+            globalThis.toastr?.warning?.(t('Previous scene is not saved. Analysis paused.'),'ScenePulse');
+            return;
+        }
+        if (SillyTavern.getContext().getRequestHeaders && !await waitForSavedReply(metadataTicket)) {
+            globalThis.toastr?.warning?.(t('Could not verify the saved reply. Retry scene generation.'),'ScenePulse');
+            return;
+        }
         // Re-check the exact chat/message/swipe after the delay. A swipe, edit,
         // deletion or chat switch must not let this old timer generate into the
         // new branch. Also avoid a duplicate call if another path already saved it.
@@ -393,7 +403,13 @@ async function handleCharMsg(idx){
         if(panel){spAutoShow();showLoadingOverlay(document.getElementById('sp-panel-body'),t('Generating Scene'),t('Analyzing context'));showStopButton();startElapsedTimer()}
         showChatBanner(t('Generating Scene'));
         const preNonce=genNonce;
-        snap=await runManualSceneBuild(idx,'auto:separate');
+        if (!isMetadataWriteCurrent(metadataTicket)) {
+            hideStopButton();stopElapsedTimer();
+            clearLoadingOverlay(document.getElementById('sp-panel-body'));clearThoughtLoading();
+            return;
+        }
+        snap=await runManualSceneBuild(idx,'auto:separate',null,{ metadataTicket });
+        if (snap && !await flushMetadata()) snap=null;
         if(genNonce>preNonce+1){log('Auto-gen: stale caller, cancel handled UI');return}
         hideStopButton();stopElapsedTimer();
         clearLoadingOverlay(document.getElementById('sp-panel-body'));clearThoughtLoading();
@@ -419,44 +435,6 @@ export async function onMessageSwiped(idx){
         setTimeout(()=>renderExisting(id),0);
         reconcileSceneBuildUi();
         return;
-    }
-    const s=getSettings();
-    if(s.enabled&&s.injectionMethod==='inline'&&Number.isFinite(id)&&anyPanelsActive()){
-        try{
-            const extracted=extractInlineTracker(id);
-            if(extracted){
-                const swipeId=getActiveSwipeId(id);
-                const owner=captureOperationOwner(id,swipeId,{trackSource:false});
-                log('MESSAGE_SWIPED: recovering inline tracker for',id,'swipe',swipeId);
-                await runSceneBuild({
-                    messageId:id,
-                    swipeId,
-                    source:'auto:together:swipe-recover',
-                    run:async({operation,setStatus,isCurrent,markRequest})=>{
-                        markRequest(true);
-                        try{
-                            setStatus('parsing');
-                            setStatus('saving');
-                            const result=await processExtraction(id,extracted,'auto:together:swipe-recover',{
-                                swipeId,expectedSwipeId:swipeId,
-                                baseSnapshot:getPrevSnapshot(id),
-                                expectedChatKey:owner.chatKey,
-                                expectedParentFingerprint:owner.parentFingerprint,
-                                owner,
-                                stopHider:false,unlockGen:true,
-                                sceneBuildOperationId:operation.operationId,
-                            });
-                            if(!isCurrent())return null;
-                            return result;
-                        }finally{markRequest(false)}
-                    },
-                });
-                const snap=getTrustedSnapshotFor(id);
-                try{updateThoughts(snap?normalizeTracker(snap):null)}catch{}
-                setTimeout(()=>renderExisting(id),0);
-                return;
-            }
-        }catch(e){warn('MESSAGE_SWIPED swipe recover:',e)}
     }
     try{updateThoughts(null)}catch{}
     setTimeout(()=>renderExisting(id),0);
@@ -491,44 +469,6 @@ export async function renderExisting(targetMessageId){
             log('renderExisting: normalizing latest snapshot',latestKey,'raw keys=',Object.keys(latestRaw||{}).join(','));
             latest=normalizeTracker(latestRaw);
         }catch(e){warn('normalize snapshot',latestKey,':',e)}
-    }
-    // RECOVERY: If no snapshots found, walk every AI message that contains
-    // an inline tracker block, extract each, and replay them through delta-
-    // merge so the wiki / character-history have a complete record. Without
-    // this, starting ScenePulse on an existing N-message chat would only
-    // recover ONE snapshot (the last) — every character introduced in
-    // earlier messages would be missing from history. (Issue #11)
-    if(!latest&&latestStatus!=='stale'&&!Number.isFinite(targetId)&&getSettings().injectionMethod==='inline'){
-        try{
-            const{chat}=SillyTavern.getContext();
-            const{mergeDelta:_md}=await import('../generation/delta-merge.js');
-            let recovered=0;
-            let mergedSoFar=null;
-            for(let i=0;i<chat.length;i++){
-                if(chat[i]?.is_user)continue;
-                const raw=chat[i]?.mes||'';
-                if(!(raw.includes(SP_MARKER_START)||raw.match(/```json\s*\n?[\s\S]{500,}```\s*$/)))continue;
-                const extracted=extractInlineTracker(i);
-                if(!extracted)continue;
-                // Replay each extracted block through delta-merge against
-                // the running merged state so off-scene characters persist
-                // across the recovered timeline. Idempotent: identical
-                // raw payloads always produce identical merged output.
-                const merged=mergedSoFar?_md(mergedSoFar,extracted):extracted;
-                sanitizeCharacterCustomFields(merged,{preserveAliases:true});
-                const norm=normalizeTracker(merged);
-                setCurrentSnapshotMesIdx(i);
-                saveSnapshot(i,norm);
-                mergedSoFar=norm;
-                latest=norm;
-                latestKey=i;
-                recovered++;
-            }
-            if(recovered>0){
-                await ensureChatSaved();
-                log('renderExisting: backfilled',recovered,'snapshots from chat history');
-            }
-        }catch(e){warn('renderExisting inline recovery:',e)}
     }
     if(latest){
         log('renderExisting: latest snapshot has chars=',latest.characters?.length||0,'rels=',latest.relationships?.length||0);

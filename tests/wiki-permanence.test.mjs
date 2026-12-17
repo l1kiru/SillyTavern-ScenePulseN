@@ -28,7 +28,7 @@ if (typeof localStorage === 'undefined') {
     globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 }
 
-const { saveSnapshot, getWikiArchive, getTrackerData } = await import('../src/settings.js');
+const { stageSnapshot: saveSnapshot, getWikiArchive, getTrackerData } = await import('../src/settings.js');
 
 let pass = 0, fail = 0;
 const failures = [];

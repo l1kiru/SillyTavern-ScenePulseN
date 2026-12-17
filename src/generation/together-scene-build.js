@@ -49,6 +49,7 @@ export async function processTogetherExtraction(mesIdx, extracted, source, inlin
             expectedChatKey: baseOpts.expectedChatKey ?? inlineCtx?.chatKey,
             expectedParentFingerprint: baseOpts.expectedParentFingerprint ?? inlineCtx?.parentFingerprint,
             owner: baseOpts.owner ?? inlineCtx?.owner,
+            metadataTicket: inlineCtx?.metadataTicket,
             sceneBuildOperationId: opId,
             frozenRequestSchema: baseOpts.frozenRequestSchema ?? inlineCtx?.frozenRequestSchema,
             frozenDeltaMode: baseOpts.frozenDeltaMode ?? inlineCtx?.frozenDeltaMode,

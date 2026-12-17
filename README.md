@@ -98,7 +98,7 @@ For another user, use that user's extension directory. Restart SillyTavern after
 1. Open a chat and **Extensions → ScenePulse** settings. The interface may use the
    original ScenePulse name in some controls.
 2. Follow the setup wizard and choose a recovery connection profile if you want
-   automatic recovery when an inline tracker is missing. The current **7.2.1**
+   automatic recovery when an inline tracker is missing. The **7.2.1**
    setup starts with a language selector; language is also available in settings.
 3. Start with **Together**, the default, or choose **Separate** for a dedicated
    tracking request. Keep automatic generation enabled to update after replies.
@@ -134,7 +134,11 @@ Custom schemas and full prompt overrides must explicitly include the fields you 
 
 ## Current version
 
-**Current version: v7.2.1** — Together recovery and tracker parsing fixes. It includes:
+**Testing build v7.2.2-rc.1**
+
+Back up chat JSONL files before opening existing branches. A completed branch check can remove snapshots with unverifiable origins. Separate saves automatically. Keep the tab open until the save is confirmed. See [saving and recovery](docs/USER_GUIDE.md#saving-and-recovery).
+
+**Previous version v7.2.1** — Together recovery and tracker parsing fixes. It includes:
 
 - Continuation keeps the original full/delta mode and schema after reopening a
   chat, switching chats or refreshing state. A missing delta base requests full state.

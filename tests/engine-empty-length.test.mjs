@@ -1,3 +1,4 @@
+import { installChatDisk } from './helpers/chat-disk.mjs';
 import assert from 'node:assert/strict';
 
 const validTracker = {
@@ -21,6 +22,7 @@ const ctx = {
     },
     saveMetadata(){},saveSettingsDebounced(){},saveChat:async()=>{},
 };
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 globalThis.toastr = { error() {}, warning() {}, info() {}, success() {} };
@@ -45,6 +47,8 @@ const {generateTracker,continuationReprompt} = await import('../src/generation/e
 const {getLastExtractionFailure} = await import('../src/state.js');
 
 assert.ok(await generateTracker(3),'retry returns a valid tracker');
+await disk.nativeSave();
+assert.equal(disk.header.scenepulse.snapshots[3].location, validTracker.location);
 assert.equal(lengths.length,2);
 assert.ok(lengths[1]>lengths[0],`budget must grow after empty length (${lengths})`);
 

@@ -81,7 +81,7 @@ ctx.extensionSettings.scenepulse.autoGenerate=true;
 let providerCalls=0;
 ctx.generateRawData=async()=>{providerCalls++;return'{}'};
 globalThis.setTimeout=(callback,ms)=>{
-    if(ms===4000){ctx.chat[1].swipe_id=0;ctx.chat[1].mes=ctx.chat[1].swipes[0]}
+    if(ms===0){ctx.chat[1].swipe_id=0;ctx.chat[1].mes=ctx.chat[1].swipes[0]}
     callback();return 1;
 };
 const{onCharMsg}=await import('../src/ui/message.js');

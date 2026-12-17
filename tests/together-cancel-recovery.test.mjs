@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { installChatDisk } from './helpers/chat-disk.mjs';
+import { captureMetadataWrite } from '../src/chat-metadata-write.js';
 
 let requests = 0;
 const ctx = {
@@ -10,6 +12,7 @@ const ctx = {
     saveMetadata() {}, saveSettingsDebounced() {}, saveChat: async () => {},
     generateRawData: async () => { requests++; return '{}'; },
 };
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 globalThis.toastr = { error() {}, warning() {}, info() {}, success() {} };
@@ -27,12 +30,13 @@ const ctrl = await import('../src/generation/scene-build-controller.js');
 const { currentChatKey } = await import('../src/message-fingerprint.js');
 const { onCharMsg } = await import('../src/ui/message.js');
 function begin() {
+    disk.commit();
     state.setCancelRequested(false);
     state.setGenerating(false);
     state.setInlineExtractionDone(false);
     state.setInlineGenStartMs(Date.now());
     const op = ctrl.startSceneBuild({ messageId: 1, swipeId: 0, source: 'auto:together', chatKey: currentChatKey() });
-    state.setInlineGenerationContext({ mesIdx: 1, swipeId: 0, chatKey: currentChatKey(), sceneBuildOperationId: op.operationId });
+    state.setInlineGenerationContext({ mesIdx: 1, swipeId: 0, chatKey: currentChatKey(), metadataTicket: captureMetadataWrite(), sceneBuildOperationId: op.operationId });
     return op;
 }
 

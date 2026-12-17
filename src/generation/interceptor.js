@@ -1,3 +1,4 @@
+import { captureMetadataWrite } from '../chat-metadata-write.js';
 import { estimateTokens } from '../token-count.js';
 import { prepareSnapshotContext, CONTINUITY_CONTEXT_NOTE } from '../continuity.js';
 import { trackerContract } from './tracker-contract.js';
@@ -289,6 +290,9 @@ ${outputFormat}`;
     return text;
 }
 
+import { pendingScene, flushMetadata } from '../chat-metadata-write.js';
+import { t } from '../i18n.js';
+
 export const scenePulseInterceptor=async function(chat,cs,abort,type){
     const s=getSettings();
     if(!s.enabled)return;
@@ -299,6 +303,15 @@ export const scenePulseInterceptor=async function(chat,cs,abort,type){
             if (getActivePromptInjectionRun()) suspendPromptInjection();
         } catch {}
         return;
+    }
+    if (pendingScene()) {
+        const owner=SillyTavern.getContext().chatMetadata;
+        const saved=await flushMetadata();
+        if (owner!==SillyTavern.getContext().chatMetadata) return;
+        if (!saved || pendingScene()) {
+            globalThis.toastr?.warning?.(t('Previous scene is not saved. Analysis paused.'),'ScenePulse');
+            return;
+        }
     }
     // Resume after nested quiet suspend before starting / continuing Together.
     try {
@@ -352,6 +365,7 @@ export const scenePulseInterceptor=async function(chat,cs,abort,type){
             chatKey:currentChatKey(),
             parentFingerprint:currentChatFingerprint(_targetMesIdx-1),
             owner:_owner,
+            metadataTicket: captureMetadataWrite(),
             sceneBuildOperationId:_sceneOp.operationId,
         };
         setInlineGenerationContext(_inlineCtx);

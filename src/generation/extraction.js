@@ -2,7 +2,7 @@ import { estimateTokens } from '../token-count.js';
 // ── extraction.js — Inline/Together Mode: Extract tracker JSON from AI response ──
 
 import { log, warn, err } from '../logger.js';
-import { ensureChatSaved, shouldUseDelta } from '../settings.js';
+import { shouldUseDelta } from '../settings.js';
 import { jsonrepair } from '../vendor/jsonrepair.mjs';
 import { setLastExtractionFailure } from '../state.js';
 import { currentChatFingerprint, currentChatKey, captureOperationOwner } from '../message-fingerprint.js';
@@ -415,30 +415,6 @@ export function extractInlineTracker(mesIdx){
                 }catch{mesEl.textContent=cleanedMsg}
             }
             log('extractInlineTracker: stripped tracker block from message ('+raw.length+'\u2192'+cleanedMsg.length+' chars)');
-            // Save cleaned message to disk
-            ensureChatSaved();
-            // Safety re-check: other extensions may re-render the message with stale text
-            const _stripIdx=mesIdx;const _cleanTxt=cleanedMsg;
-            const _safetyRestrip=()=>{
-                try{
-                    const el=document.querySelector(`.mes[mesid="${_stripIdx}"] .mes_text`);
-                    if(!el)return;
-                    const txt=el.textContent||'';
-                    if(txt.includes('SP_TRACKER_START')||txt.includes('"sceneTopic"')||txt.includes('"relationships"')){
-                        log('extractInlineTracker: safety re-strip for message',_stripIdx);
-                        const{messageFormatting}=SillyTavern.getContext();
-                        if(typeof messageFormatting==='function')el.innerHTML=messageFormatting(_cleanTxt,'',false,false,_stripIdx);
-                        else el.textContent=_cleanTxt;  // v6.27.13: defense-in-depth — see comment in primary write site above
-                    }
-                    // Also hide any visible think blocks that contain tracker remnants
-                    el.querySelectorAll('details.thinking_block, .mes_reasoning').forEach(tb=>{
-                        if(tb.textContent.includes('SP_TRACKER_START')||tb.textContent.includes('"sceneTopic"'))tb.style.display='none';
-                    });
-                }catch{}
-            };
-            setTimeout(_safetyRestrip,500);
-            setTimeout(_safetyRestrip,1500);
-            setTimeout(_safetyRestrip,3000);
         }
         setLastExtractionFailure(null);
         return parsed;

@@ -45,7 +45,7 @@ const {
     rearmForceFullAfterFailedFullRun,
     sanitizeCharacterCustomFields,
     saveSettings,
-    saveSnapshot,
+    stageSnapshot: saveSnapshot,
     setPanelActivationStrategy,
     shouldUseDelta,
 } = await import('../src/settings.js');
@@ -348,10 +348,11 @@ console.log('\n── Frozen snapshot field contracts ──');
  _ctx.chatMetadata.scenepulse.chatPanels=[];
  const frozen={characters:[{name:'Alice',gender:'female',injury_state:'Arm wound'}]};
  saveSnapshot(12,frozen,0,{customFieldSpecs:specs});
- eq('saving an in-flight result uses its frozen field contract',frozen.characters[0].injury_state,'Arm wound');
+ eq('saving an in-flight result uses its frozen field contract',getSnapshotFor(12,0).characters[0].injury_state,'Arm wound');
  const edited={characters:[{name:'Alice',injury_state:'Arm wound'}]};
  saveSnapshot(13,edited,0);
- ok('ordinary edits still use current field contracts',!Object.hasOwn(edited.characters[0],'injury_state'));
+ ok('ordinary edits still use current field contracts',!Object.hasOwn(getSnapshotFor(13,0).characters[0],'injury_state'));
+ eq('sanitizing a detached snapshot preserves its input',edited.characters[0].injury_state,'Arm wound');
  _ctx.chatMetadata.scenepulse.chatPanels=beforePanels;
 }
 

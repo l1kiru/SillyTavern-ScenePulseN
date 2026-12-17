@@ -24,7 +24,7 @@ globalThis.document = {
 globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 720 };
 
 const {
-    saveSnapshot, getSnapshotStatus, getLatestSnapshot, getPrevSnapshot, hasStaleSnapshotBefore,
+    stageSnapshot: saveSnapshot, getSnapshotStatus, getLatestSnapshot, getPrevSnapshot, hasStaleSnapshotBefore,
 } = await import('../src/settings.js');
 const { currentChatFingerprint, currentChatKey } = await import('../src/message-fingerprint.js');
 const { processExtraction } = await import('../src/generation/pipeline.js');

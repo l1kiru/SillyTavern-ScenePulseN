@@ -1,44 +1,43 @@
-// src/ui/edit-mode.js — Inline editing support for panel fields
 import { log } from '../logger.js';
-import { getLatestSnapshot } from '../settings.js';
 
-// Makes an element click-to-edit when edit mode is on
-export function mkEditable(el,getValue,setValue){
+// The field renders confirmed memory. A submitted edit is shown in the
+// save status until the ordinary SillyTavern write is confirmed.
+export function mkEditable(el, canEdit, submit) {
+    let originalText;
     el.classList.add('sp-editable');
-    el.addEventListener('click',(e)=>{
+    el.addEventListener('click', e => {
         e.stopPropagation();
-        const panel=document.getElementById('sp-panel');
-        if(!panel?.classList.contains('sp-edit-mode'))return;
-        if(el.contentEditable==='true')return;
-        el.contentEditable='true';
+        if (!el.closest('#sp-panel')?.classList.contains('sp-edit-mode') ||
+            el.contentEditable === 'true' || !canEdit()) return;
+        originalText = el.textContent;
+        el.contentEditable = 'true';
         el.classList.add('sp-editing');
         el.focus();
-        const range=document.createRange();range.selectNodeContents(el);
-        const sel=window.getSelection();sel.removeAllRanges();sel.addRange(range);
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
     });
-    function save(){
-        if(el.contentEditable!=='true')return;
-        el.contentEditable='false';
+
+    function finish({ commit = true } = {}) {
+        if (el.contentEditable !== 'true') return;
+        const value = el.textContent.trim();
+        el.contentEditable = 'false';
         el.classList.remove('sp-editing');
-        const newVal=el.textContent.trim();
-        if(newVal!==getValue()){
-            if(setValue(newVal)===false){
-                el.textContent=String(getValue()??'');
-                return;
-            }
-            const snap=getLatestSnapshot();
-            if(snap){
-                // v6.24.0: stamp the snapshot as user-edited so the temporal
-                // validator skips it on the next turn's comparison. Without
-                // this, a user editing the time field via the panel would
-                // get auto-corrected on the very next AI message.
-                if(!snap._spMeta)snap._spMeta={};
-                snap._spMeta.userEdited=true;
-                SillyTavern.getContext().saveMetadata();
-                log('Field edited:',newVal.substring(0,40))
-            }
+        el.textContent = originalText;
+        if (commit && canEdit()) {
+            void Promise.resolve(submit(value)).then(queued => {
+                if (queued) log('Snapshot field edit prepared');
+            });
         }
     }
-    el.addEventListener('blur',save);
-    el.addEventListener('keydown',(e)=>{if(e.key==='Enter'){e.preventDefault();save()}});
+
+    el.addEventListener('blur', () => finish());
+    el.addEventListener('keydown', e => {
+        if (e.key !== 'Enter' && e.key !== 'Escape') return;
+        e.preventDefault();
+        if (e.key === 'Escape') e.stopPropagation();
+        finish({ commit: e.key === 'Enter' });
+    });
 }

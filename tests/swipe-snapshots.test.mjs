@@ -1,7 +1,8 @@
+import { installChatDisk } from './helpers/chat-disk.mjs';
 // Regression coverage for per-swipe tracker ownership and stale writes.
 
 const ctx = {
-    name1: 'User', name2: 'Alice', groupId: null, selected_group: null,
+    name1: 'User', name2: 'Alice', chatId: 'swipes', groupId: null, selected_group: null,
     groups: [], characters: [],
     chat: [
         { is_user: true, mes: 'Hello' },
@@ -11,6 +12,7 @@ const ctx = {
     extensionSettings: { scenepulse: {} },
     saveMetadata() {}, saveSettingsDebounced() {},
 };
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 globalThis.toastr = { error() {}, warning() {}, info() {}, success() {} };
@@ -23,7 +25,7 @@ globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 720 
 
 const {
     getTrackerData, getLatestSnapshot, getSnapshotEntryForMessage, getSnapshotFor, getPrevSnapshot,
-    saveSnapshot, reconcileSnapshotsAfterChatMutation, clearAllSnapshots,
+    stageSnapshot: saveSnapshot, reconcileSnapshotsAfterChatMutation, clearAllSnapshots,
 } = await import('../src/settings.js');
 
 let pass = 0, fail = 0;
@@ -76,7 +78,12 @@ reconcileSnapshotsAfterChatMutation({ type: 'message-delete' });
 eq('last-message deletion removes out-of-range bucket', getTrackerData().swipeSnapshots['3'], undefined);
 eq('last-message deletion restores previous scene', getLatestSnapshot()?.sceneSummary, 'First');
 
-clearAllSnapshots();
+const { captureMetadataWrite } = await import('../src/chat-metadata-write.js');
+disk.commit();
+eq('clear is staged against the saved chat', await clearAllSnapshots(captureMetadataWrite()), true);
+eq('pending clear leaves disk memory intact', disk.header.scenepulse.snapshots[1].sceneSummary, 'First');
+await disk.nativeSave();
+eq('saved chat has no swipe buckets', disk.header.scenepulse.swipeSnapshots, {});
 eq('clear removes swipe buckets', Object.keys(getTrackerData().swipeSnapshots), []);
 eq('clear removes active mirrors', Object.keys(getTrackerData().snapshots), []);
 

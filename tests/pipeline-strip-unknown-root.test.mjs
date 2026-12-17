@@ -1,3 +1,4 @@
+import { installChatDisk } from './helpers/chat-disk.mjs';
 import assert from 'node:assert/strict';
 
 const validTracker = {
@@ -15,6 +16,7 @@ const ctx = {
     chatMetadata:{scenepulse:{snapshots:{}}},extensionSettings:{scenepulse:{showThoughts:false}},
     saveMetadata(){},saveSettingsDebounced(){},saveChat:async()=>{},
 };
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 globalThis.toastr = { error() {}, warning() {}, info() {}, success() {} };
@@ -37,8 +39,14 @@ for (const [mesIdx,mode] of [[1,'full'],[3,'delta']]) {
     assert.ok(await processExtraction(mesIdx,extracted,'auto:together',{
         frozenDeltaMode:mode==='delta',frozenRequestSchema:schema,
     }));
-    const snap=getSnapshotFor(mesIdx);
-    assert.ok(snap,'snapshot saved');
+    const snap=ctx.chatMetadata.scenepulse.snapshots[mesIdx];
+    assert.ok(snap,'Together stages the snapshot in the native header');
+    assert.equal(disk.forced, 0);
+    assert.equal(disk.header.scenepulse.snapshots[mesIdx], undefined);
+    disk.commit();
+    assert.ok(await (await import('../src/chat-metadata-write.js')).confirmPendingMetadata());
+    assert.ok(getSnapshotFor(mesIdx));
+    assert.equal(disk.header.scenepulse.snapshots[mesIdx].customSignal, 'declared');
     assert.ok(!Object.hasOwn(snap,'sceneTopicChanged'),'unknown root field dropped');
     assert.ok(!Object.hasOwn(snap,'soundEnvironmentChanged'));
     assert.equal(snap.customSignal,'declared','schema-declared custom fields survive');

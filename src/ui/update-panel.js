@@ -11,7 +11,7 @@ import { markStart as _spPmStart, markEnd as _spPmEnd } from '../perf-monitor.js
 import { t } from '../i18n.js';
 import { DEFAULTS } from '../constants.js';
 import { getSettings, buildProfileView, getActivePanels, canGenerateScene, getActiveSwipeId, getPanelActivationStrategy } from '../settings.js';
-import { getLatestSnapshot, getPrevSnapshot } from '../settings.js';
+import { getLatestSnapshot, getPrevSnapshot, captureSnapshotEdit, isSnapshotEditCurrent, queueSnapshotEdit } from '../settings.js';
 import {
     customPanelScope,
     customPanelSectionKey,
@@ -182,7 +182,7 @@ function _findQuestStorageIdx(snap, tierKey, name) {
     return -1;
 }
 
-function _showAddQuestDialog(tierName,tierKey,d){
+function _showAddQuestDialog(tierName,tierKey,addQuest){
     const overlay=document.createElement('div');overlay.className='sp-confirm-overlay';
     overlay.innerHTML=`<div class="sp-confirm-dialog sp-quest-dialog">
         <div class="sp-confirm-title">${t('Add Quest')} \u2014 ${esc(tierName)}</div>
@@ -212,10 +212,8 @@ function _showAddQuestDialog(tierName,tierKey,d){
         if(!name){overlay.querySelector('#sp-qd-name').focus();return}
         const urgency=overlay.querySelector('#sp-qd-urgency').value;
         const detail=(overlay.querySelector('#sp-qd-detail').value||'').trim();
-        const newQuest={name,urgency,detail};
-        if(!d[tierKey])d[tierKey]=[];d[tierKey].push(newQuest);
-        const snap=getLatestSnapshot();if(snap){if(!snap[tierKey])snap[tierKey]=[];snap[tierKey].push(newQuest);try{SillyTavern.getContext().saveMetadata()}catch(ex){}}
-        close();const norm=normalizeTracker(snap||d);updatePanel(norm);toastr.success(t('Added')+': '+name,tierName);
+        void addQuest(tierKey, { name, urgency, detail });
+        close();
     });
     // Enter key in name field submits
     overlay.querySelector('#sp-qd-name').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();overlay.querySelector('.sp-quest-dialog-ok').click()}});
@@ -378,6 +376,23 @@ function _updatePanelInner(d,_force=false){
     // Filter to only charactersPresent — sync characters/relationships name sets
     if(!d?._spViewFiltered)d=filterForView(d);
     set_cachedNormData(d); // Cache for panel manager toggles
+    const editTarget = captureSnapshotEdit(currentSnapshotMesIdx, d?._spMeta);
+    const canEdit = () => currentSnapshotMesIdx === editTarget?.messageId && isSnapshotEditCurrent(editTarget);
+    const edit = mutate => {
+        if (!canEdit()) return false;
+        return queueSnapshotEdit(editTarget, mutate);
+    };
+    const editable = (el, getValue, mutate) => mkEditable(el, canEdit, value => {
+        if (value === String(getValue() ?? '').trim()) return false;
+        return edit(snapshot => mutate(snapshot, value));
+    });
+    const addQuest = (tier, quest) => edit(snapshot => (snapshot[tier] ??= []).push(quest));
+    const editQuest = (tier, name, change) => edit(snapshot => {
+        const index = _findQuestStorageIdx(snapshot, tier, name);
+        if (index < 0) return false;
+        change(snapshot[tier], index);
+        return true;
+    });
     // Restore generation metadata from persisted snapshot data
     restoreGenerationMeta(d);
     if(!_isTimelineScrub)log('updatePanel: chars=',d?.characters?.length||0,'rels=',d?.relationships?.length||0,
@@ -654,13 +669,13 @@ function _updatePanelInner(d,_force=false){
 
     // Make dashboard values editable
     const _wxVal=dash.querySelector('.sp-dash-card-weather .sp-dash-value');
-    if(_wxVal)mkEditable(_wxVal,()=>d.weather||'',v=>{d.weather=v;const snap=getLatestSnapshot();if(snap)snap.weather=v});
+    if(_wxVal)editable(_wxVal,()=>d.weather||'',(snap,v)=>{snap.weather=v});
     const _timeVal=dash.querySelector('.sp-time-value');
-    if(_timeVal)mkEditable(_timeVal,()=>d.time||'',v=>{d.time=v;const snap=getLatestSnapshot();if(snap)snap.time=v});
+    if(_timeVal)editable(_timeVal,()=>d.time||'',(snap,v)=>{snap.time=v});
     const _dateDay=dash.querySelector('.sp-dash-day');
-    if(_dateDay)mkEditable(_dateDay,()=>d.date||'',v=>{d.date=v;const snap=getLatestSnapshot();if(snap)snap.date=v});
+    if(_dateDay)editable(_dateDay,()=>d.date||'',(snap,v)=>{snap.date=v});
     const _tempVal=dash.querySelector('.sp-temp-bar-label');
-    if(_tempVal)mkEditable(_tempVal,()=>d.temperature||'',v=>{d.temperature=v;const snap=getLatestSnapshot();if(snap)snap.temperature=v});
+    if(_tempVal)editable(_tempVal,()=>d.temperature||'',(snap,v)=>{snap.temperature=v});
 
     // Location bar (simplified icon logic -- uses default compass for brevity; full icon set preserved in index.js)
     if(d.location){
@@ -680,7 +695,7 @@ function _updatePanelInner(d,_force=false){
             setTimeout(()=>card.classList.remove('sp-st-show'),4500);
         });
         const locTextEl=loc.querySelector('.sp-dash-loc-text');
-        if(locTextEl)mkEditable(locTextEl,()=>d.location||'',v=>{d.location=v;const snap=getLatestSnapshot();if(snap)snap.location=v});
+        if(locTextEl)editable(locTextEl,()=>d.location||'',(snap,v)=>{snap.location=v});
         envDiv.appendChild(loc);
     }
     // Hide disabled dashboard cards
@@ -739,7 +754,7 @@ function _updatePanelInner(d,_force=false){
             sr.innerHTML = `<div class="sp-row-label">${esc(t('Summary'))}</div>`;
             const sv = document.createElement('div'); sv.className = 'sp-row-value sp-scene-summary'; sv.textContent = d.sceneSummary;
             if (_changed('sceneSummary')) sr.classList.add('sp-scene-changed');
-            mkEditable(sv, () => d.sceneSummary || '', v => { d.sceneSummary = v; const snap = getLatestSnapshot(); if (snap) snap.sceneSummary = v; });
+            editable(sv, () => d.sceneSummary || '', (snap,v) => { snap.sceneSummary = v; });
             sr.appendChild(sv); f.appendChild(sr);
         }
         const continuity=document.createElement('div');
@@ -758,7 +773,7 @@ function _updatePanelInner(d,_force=false){
             let displayVal=d[key]||'\u2014';
             if(key==='sceneTension'&&d[key])displayVal=t(d[key]).toUpperCase();
             const val=document.createElement('div');val.className='sp-row-value';val.textContent=displayVal;
-            mkEditable(val,()=>d[key]||'',v=>{d[key]=v;const snap=getLatestSnapshot();if(snap)snap[key]=v});
+            editable(val,()=>d[key]||'',(snap,v)=>{snap[key]=v});
             r.appendChild(val);f.appendChild(r);
         }
         // v6.9.10: charactersPresent row REMOVED from scene panel.
@@ -824,7 +839,7 @@ function _updatePanelInner(d,_force=false){
         nsTitle.addEventListener('click',()=>nsDiv.classList.toggle('sp-tier-open'));
         const nsBody=document.createElement('div');nsBody.className='sp-tier-body';
         const nsText=document.createElement('div');nsText.className='sp-quest-star';nsText.textContent=ns||t('Not yet revealed');
-        mkEditable(nsText,()=>d.northStar||'',v=>{d.northStar=v;const snap=getLatestSnapshot();if(snap)snap.northStar=v});
+        editable(nsText,()=>d.northStar||'',(snap,v)=>{snap.northStar=v});
         nsBody.appendChild(nsText);nsDiv.appendChild(nsTitle);nsDiv.appendChild(nsBody);f.appendChild(nsDiv)}
         // Quest tiers
         const QUEST_ICONS={main:'<svg class="sp-tier-icon" viewBox="0 0 16 16" fill="none"><path d="M3 14V3a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v11l-5-2.5L3 14z" fill="currentColor" opacity="0.2" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/><line x1="6" y1="5" x2="10" y2="5" stroke="currentColor" stroke-width="0.9" opacity="0.5" stroke-linecap="round"/><line x1="6" y1="7.5" x2="10" y2="7.5" stroke="currentColor" stroke-width="0.9" opacity="0.5" stroke-linecap="round"/></svg>',side:'<svg class="sp-tier-icon" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.1" fill="currentColor" opacity="0.1"/><path d="M8 4v4.5l3 1.5" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" opacity="0.6"/><circle cx="8" cy="8" r="1" fill="currentColor" opacity="0.4"/></svg>'};
@@ -845,11 +860,8 @@ function _updatePanelInner(d,_force=false){
             if(!tier.i?.length){
                 const emptyDiv=document.createElement('div');emptyDiv.className='sp-plot-empty';
                 emptyDiv.innerHTML=`<span class="sp-plot-empty-text">${esc(t(tier.empty))}</span>`;
-                emptyDiv.classList.add('sp-editable');
-                emptyDiv.addEventListener('click',(e)=>{e.stopPropagation();const panel=document.getElementById('sp-panel');if(!panel?.classList.contains('sp-edit-mode'))return;if(emptyDiv.contentEditable==='true')return;emptyDiv.contentEditable='true';emptyDiv.classList.add('sp-editing');emptyDiv.textContent='';emptyDiv.focus()});
-                const saveNewQuest=()=>{if(emptyDiv.contentEditable!=='true')return;emptyDiv.contentEditable='false';emptyDiv.classList.remove('sp-editing');const val=emptyDiv.textContent.trim();if(val){const newQuest={name:val,urgency:'moderate',detail:''};if(!d[tier.key])d[tier.key]=[];d[tier.key].push(newQuest);const snap=getLatestSnapshot();if(snap){if(!snap[tier.key])snap[tier.key]=[];snap[tier.key].push(newQuest);SillyTavern.getContext().saveMetadata()}const norm=normalizeTracker(snap||d);updatePanel(norm);toastr.success(t('Added')+': '+val,tier.t)}else{emptyDiv.innerHTML=`<span class="sp-plot-empty-text">${esc(t(tier.empty))}</span>`}};
-                emptyDiv.addEventListener('blur',saveNewQuest);
-                emptyDiv.addEventListener('keydown',(e)=>{if(e.key==='Enter'){e.preventDefault();saveNewQuest()}});
+                mkEditable(emptyDiv, canEdit, name => name &&
+                    addQuest(tier.key, { name, urgency: 'moderate', detail: '' }));
                 tierBody.appendChild(emptyDiv);
             } else {for(let qi=0;qi<tier.i.length;qi++){const p=tier.i[qi];const _qs=_classifyQuest(p,tier.key);const _isResolved=p.urgency==='resolved';const e=document.createElement('div');e.className='sp-plot-entry';if(_qs==='new'||_qs==='updated')e.classList.add('sp-card-open');if(_isResolved)e.classList.add('sp-quest-resolved');const nameEl=document.createElement('span');nameEl.className='sp-plot-name';nameEl.textContent=p.name||'';const headerDiv=document.createElement('div');headerDiv.className='sp-quest-header';
             // Status badge (NEW/UPDATED/RESOLVED) — placed in right group, far-right
@@ -868,20 +880,25 @@ function _updatePanelInner(d,_force=false){
             {const actWrap=document.createElement('span');actWrap.className='sp-quest-actions';
             if(_isResolved){
                 const undoBtn=document.createElement('button');undoBtn.className='sp-quest-action sp-quest-undo';undoBtn.title=t('Restore quest');undoBtn.innerHTML='<svg viewBox="0 0 14 14" width="12" height="12" fill="none"><path d="M3 7h4a3.5 3.5 0 0 1 0 7H5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M5.5 4.5L3 7l2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-                undoBtn.addEventListener('click',(ev)=>{ev.stopPropagation();p.urgency=p._prevUrgency||'moderate';delete p._prevUrgency;const snap=getLatestSnapshot();const _si=_findQuestStorageIdx(snap,tier.key,p.name);if(_si>=0){snap[tier.key][_si].urgency=p.urgency;delete snap[tier.key][_si]._prevUrgency}try{SillyTavern.getContext().saveMetadata()}catch(ex){}const norm=normalizeTracker(snap||d);updatePanel(norm);toastr.info(t('Restored')+': '+p.name,tier.t)});
+                undoBtn.addEventListener('click', ev => { ev.stopPropagation(); void editQuest(tier.key, p.name, (quests, i) => { quests[i].urgency = quests[i]._prevUrgency || 'moderate'; delete quests[i]._prevUrgency; }); });
                 actWrap.appendChild(undoBtn);
             } else {
                 const completeBtn=document.createElement('button');completeBtn.className='sp-quest-action sp-quest-complete';completeBtn.title=t('Mark as completed');completeBtn.innerHTML='<svg viewBox="0 0 14 14" width="12" height="12" fill="none"><path d="M3 7.5l3 3 5.5-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-                completeBtn.addEventListener('click',(ev)=>{ev.stopPropagation();p._prevUrgency=p.urgency||'moderate';p.urgency='resolved';const snap=getLatestSnapshot();const _si=_findQuestStorageIdx(snap,tier.key,p.name);if(_si>=0){snap[tier.key][_si]._prevUrgency=p._prevUrgency;snap[tier.key][_si].urgency='resolved'}try{SillyTavern.getContext().saveMetadata()}catch(ex){}const norm=normalizeTracker(snap||d);updatePanel(norm);toastr.success(t('Completed')+': '+p.name,tier.t)});
+                completeBtn.addEventListener('click', ev => { ev.stopPropagation(); void editQuest(tier.key, p.name, (quests, i) => { quests[i]._prevUrgency = quests[i].urgency || 'moderate'; quests[i].urgency = 'resolved'; }); });
                 const removeBtn=document.createElement('button');removeBtn.className='sp-quest-action sp-quest-remove';removeBtn.title=t('Remove quest');removeBtn.innerHTML='<svg viewBox="0 0 14 14" width="12" height="12" fill="none"><line x1="3" y1="3" x2="11" y2="11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><line x1="11" y1="3" x2="3" y2="11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
-                removeBtn.addEventListener('click',async(ev)=>{ev.stopPropagation();const qName=p.name;const ok=await spConfirm(t('Remove Quest'),t('Remove')+' "'+qName+'" '+t('from')+' '+tier.t+'?');if(!ok)return;if(!d[tier.key])return;d[tier.key].splice(qi,1);const snap=getLatestSnapshot();if(snap&&Array.isArray(snap[tier.key])){const _si=_findQuestStorageIdx(snap,tier.key,qName);if(_si>=0){snap[tier.key].splice(_si,1);try{SillyTavern.getContext().saveMetadata()}catch(ex){}}}const norm=normalizeTracker(snap||d);updatePanel(norm);toastr.info(t('Removed')+': '+qName,tier.t)});
+                removeBtn.addEventListener('click', async ev => {
+                    ev.stopPropagation();
+                    if (!canEdit()) return;
+                    const ok = await spConfirm(t('Remove Quest'), t('Remove') + ' "' + p.name + '" ' + t('from') + ' ' + tier.t + '?');
+                    if (ok) void editQuest(tier.key, p.name, (quests, i) => quests.splice(i, 1));
+                });
                 actWrap.appendChild(completeBtn);actWrap.appendChild(removeBtn);
             }
             rightGroup.appendChild(actWrap);headerDiv.appendChild(rightGroup)}
-            headerDiv.addEventListener('click',(ev)=>{if(ev.target.closest('.sp-quest-actions'))return;e.classList.toggle('sp-card-open')});e.appendChild(headerDiv);const detailEl=document.createElement('div');detailEl.className='sp-quest-detail';detailEl.textContent=p.detail||'\u2014';if(!p.detail){detailEl.classList.add('sp-empty-field');detailEl.dataset.placeholder=t('Quest details')}mkEditable(detailEl,()=>p.detail||'',v=>{p.detail=v;const snap=getLatestSnapshot();const _si=_findQuestStorageIdx(snap,tier.key,p.name);if(_si>=0)snap[tier.key][_si].detail=v});e.appendChild(detailEl);mkEditable(nameEl,()=>p.name||'',v=>{const _oldName=p.name;p.name=v;const snap=getLatestSnapshot();const _si=_findQuestStorageIdx(snap,tier.key,_oldName);if(_si>=0)snap[tier.key][_si].name=v});tierBody.appendChild(e)}}
+            headerDiv.addEventListener('click',(ev)=>{if(ev.target.closest('.sp-quest-actions'))return;e.classList.toggle('sp-card-open')});e.appendChild(headerDiv);const detailEl=document.createElement('div');detailEl.className='sp-quest-detail';detailEl.textContent=p.detail||'\u2014';if(!p.detail){detailEl.classList.add('sp-empty-field');detailEl.dataset.placeholder=t('Quest details')}editable(detailEl,()=>p.detail||'',(snap,v)=>{const i=_findQuestStorageIdx(snap,tier.key,p.name);if(i<0)return false;snap[tier.key][i].detail=v});e.appendChild(detailEl);editable(nameEl,()=>p.name||'',(snap,v)=>{const i=_findQuestStorageIdx(snap,tier.key,p.name);if(i<0)return false;snap[tier.key][i].name=v});tierBody.appendChild(e)}}
             // Add quest button
             const addBtn=document.createElement('button');addBtn.type='button';addBtn.className='sp-quest-add';addBtn.innerHTML='<svg viewBox="0 0 14 14" width="11" height="11" fill="none"><line x1="7" y1="2" x2="7" y2="12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><line x1="2" y1="7" x2="12" y2="7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg> '+t('Add quest');
-            addBtn.addEventListener('click',()=>{_showAddQuestDialog(tier.t,tier.key,d)});
+            addBtn.addEventListener('click',()=>{_showAddQuestDialog(tier.t,tier.key,addQuest)});
             tierBody.appendChild(addBtn);
             b.appendChild(tierBody);f.appendChild(b)}
         return f;
@@ -928,7 +945,7 @@ const _phaseFam=relPhaseFamily(rel.relPhase);
 if(rel.relType)hh+=`<span class="sp-rel-type-badge" data-ft="rel_type" title="${esc(rel.relType)}">${esc(rel.relType)}</span>`;if(rel.relPhase)hh+=`<span class="sp-rel-phase-badge" data-ft="rel_phase" data-family="${esc(_phaseFam)}" title="${esc(rel.relPhase)}">${esc(rel.relPhase)}</span>`;hh+=`</div>`;bl.innerHTML=hh;bl.querySelector('.sp-rel-header').addEventListener('click',(e)=>{if(e.target.closest('.sp-char-portrait'))return;bl.classList.toggle('sp-card-open')});
         const _body=document.createElement('div');_body.className='sp-rel-body';
         _body.insertAdjacentHTML('beforeend', renderRelationshipContinuity(rel));
-        {const meta=document.createElement('div');meta.className='sp-rel-meta';{const ttItem=document.createElement('div');ttItem.className='sp-rel-meta-item';ttItem.dataset.ft='rel_timeknown';ttItem.innerHTML=`<span class="sp-rel-meta-label">${t('Time Known')}</span>`;const ttVal=document.createElement('span');ttVal.textContent=rel.timeTogether||'\u2014';if(!rel.timeTogether){ttItem.classList.add('sp-empty-field');ttVal.dataset.placeholder=t('Time Known')}mkEditable(ttVal,()=>rel.timeTogether||'',v=>{rel.timeTogether=v;const snap=getLatestSnapshot();if(snap){const sr=snap.relationships?.find(r=>r.name===rel.name);if(sr)sr.timeTogether=v}});ttItem.appendChild(ttVal);meta.appendChild(ttItem)}{const msItem=document.createElement('div');msItem.className='sp-rel-meta-item sp-rel-milestone';msItem.dataset.ft='rel_milestone';msItem.innerHTML=`<span class="sp-rel-meta-label">${t('Milestone')}</span>`;const msVal=document.createElement('span');msVal.textContent=rel.milestone||'\u2014';if(!rel.milestone){msItem.classList.add('sp-empty-field');msVal.dataset.placeholder='Milestone'}mkEditable(msVal,()=>rel.milestone||'',v=>{rel.milestone=v;const snap=getLatestSnapshot();if(snap){const sr=snap.relationships?.find(r=>r.name===rel.name);if(sr)sr.milestone=v}});msItem.appendChild(msVal);meta.appendChild(msItem)}_body.appendChild(meta)}
+        {const meta=document.createElement('div');meta.className='sp-rel-meta';{const ttItem=document.createElement('div');ttItem.className='sp-rel-meta-item';ttItem.dataset.ft='rel_timeknown';ttItem.innerHTML=`<span class="sp-rel-meta-label">${t('Time Known')}</span>`;const ttVal=document.createElement('span');ttVal.textContent=rel.timeTogether||'\u2014';if(!rel.timeTogether){ttItem.classList.add('sp-empty-field');ttVal.dataset.placeholder=t('Time Known')}editable(ttVal,()=>rel.timeTogether||'',(snap,v)=>{const r=snap.relationships?.find(r=>r.name===rel.name);if(!r)return false;r.timeTogether=v});ttItem.appendChild(ttVal);meta.appendChild(ttItem)}{const msItem=document.createElement('div');msItem.className='sp-rel-meta-item sp-rel-milestone';msItem.dataset.ft='rel_milestone';msItem.innerHTML=`<span class="sp-rel-meta-label">${t('Milestone')}</span>`;const msVal=document.createElement('span');msVal.textContent=rel.milestone||'\u2014';if(!rel.milestone){msItem.classList.add('sp-empty-field');msVal.dataset.placeholder='Milestone'}editable(msVal,()=>rel.milestone||'',(snap,v)=>{const r=snap.relationships?.find(r=>r.name===rel.name);if(!r)return false;r.milestone=v});msItem.appendChild(msVal);meta.appendChild(msItem)}_body.appendChild(meta)}
         // Unique per-meter delta icons — emotionally distinct UP and DOWN variants
         const _H='<svg viewBox="0 0 14 14" width="13" height="13">';
         // UP: full heart (love growing)  |  DOWN: cracked heart (love fading)
@@ -1069,12 +1086,7 @@ if(rel.relType)hh+=`<span class="sp-rel-type-badge" data-ft="rel_type" title="${
         };
         for(let _ci2=0;_ci2<sortedChars.length;_ci2++){
             const{ch}=sortedChars[_ci2];
-            const _saveCharField=(key,value)=>{
-                ch[key]=value;
-                const snap=getLatestSnapshot();
-                updateCharacterField(snap?.characters,ch.name,key,value);
-                if(key==='innerThought')updateThoughts(d);
-            };
+            const _saveCharField=(snap,key,value)=>updateCharacterField(snap.characters,ch.name,key,value);
             const cc=charColor(ch.name);
             const cd=document.createElement('div');
             cd.className='sp-char-card';
@@ -1201,7 +1213,7 @@ if(rel.relType)hh+=`<span class="sp-rel-type-badge" data-ft="rel_type" title="${
                     const oldStr=String(oldVal||t('(empty)'));
                     vd.title=t('Previous')+': '+(oldStr.length>160?oldStr.substring(0,157)+'\u2026':oldStr);
                 }
-                mkEditable(vd,()=>ch[key]||'',nv=>_saveCharField(key,nv));
+                editable(vd,()=>ch[key]||'',(snap,nv)=>_saveCharField(snap,key,nv));
                 parent.appendChild(fd);parent.appendChild(vd);
             };
 
@@ -1216,7 +1228,7 @@ if(rel.relType)hh+=`<span class="sp-rel-type-badge" data-ft="rel_type" title="${
                     const oldVal=String(_prevCh?.role||t('(empty)'));
                     vd.title=t('Previous')+': '+(oldVal.length>160?oldVal.substring(0,157)+'\u2026':oldVal);
                 }
-                mkEditable(vd,()=>ch.role||'',nv=>_saveCharField('role',nv));
+                editable(vd,()=>ch.role||'',(snap,nv)=>_saveCharField(snap,'role',nv));
                 rr.appendChild(fd);rr.appendChild(vd);
                 _cbody.appendChild(rr);
             }
@@ -1241,7 +1253,7 @@ if(rel.relType)hh+=`<span class="sp-rel-type-badge" data-ft="rel_type" title="${
                     const oldVal=String(_prevCh?.innerThought||t('(empty)'));
                     tq.title=t('Previous')+': '+(oldVal.length>200?oldVal.substring(0,197)+'\u2026':oldVal);
                 }
-                mkEditable(tq,()=>ch.innerThought||'',nv=>_saveCharField('innerThought',nv));
+                editable(tq,()=>ch.innerThought||'',(snap,nv)=>_saveCharField(snap,'innerThought',nv));
                 _cbody.appendChild(tq);
                 // Immediate need — compact grid row under the thought
                 const gr=document.createElement('div');gr.className='sp-char-grid';
@@ -1346,7 +1358,7 @@ if(rel.relType)hh+=`<span class="sp-rel-type-badge" data-ft="rel_type" title="${
                             const fd=document.createElement('div');fd.className='sp-char-field';fd.textContent=l;
                             const vd=document.createElement('div');vd.className='sp-char-val';vd.textContent=(key==='fertStatus'&&v)?t(v):(v||'\u2014');
                             if(!v){fd.classList.add('sp-empty-field');vd.classList.add('sp-empty-field');vd.dataset.placeholder=l}
-                            mkEditable(vd,()=>String(ch[key]||''),nv=>_saveCharField(key,nv));
+                            editable(vd,()=>String(ch[key]||''),(snap,nv)=>_saveCharField(snap,key,nv));
                             fg.appendChild(fd);fg.appendChild(vd);
                         }
                         fertDiv.appendChild(fg);
@@ -1407,15 +1419,14 @@ if(rel.relType)hh+=`<span class="sp-rel-type-badge" data-ft="rel_type" title="${
                         const current=ch[key];
                         value.textContent=current===undefined||current===null||current===''?'\u2014':String(current);
                         markChanged(value);
-                        mkEditable(value,()=>String(ch[key]??''),next=>{
+                        editable(value,()=>String(ch[key]??''),(snap,next)=>{
                             const candidate=field.type==='number'&&next.trim()!==''?Number(next):next;
                             const normalized=normalizeCustomFieldValue(field,candidate);
                             if(!normalized.ok){
                                 toastr.error(t('Enter a whole number.'));
                                 return false;
                             }
-                            _saveCharField(key,normalized.value);
-                            return true;
+                            return _saveCharField(snap,key,normalized.value);
                         });
                         row.appendChild(value);
                     }
@@ -1590,21 +1601,20 @@ if(rel.relType)hh+=`<span class="sp-rel-type-badge" data-ft="rel_type" title="${
                     const numSpan=document.createElement('span');numSpan.className='sp-cp-number-val';
                     numSpan.textContent=str(d[f.key])||'0';
                     val.appendChild(numSpan);
-                    mkEditable(numSpan,()=>str(d[f.key])||'',v=>{
+                    editable(numSpan,()=>str(d[f.key])||'',(snap,v)=>{
                         const normalized=normalizeCustomFieldValue(f,v.trim()===''?NaN:Number(v));
                         if(!normalized.ok){
                             toastr.error(t('Enter a whole number.'));
                             return false;
                         }
-                        d[f.key]=normalized.value;
-                        const snap=getLatestSnapshot();if(snap)snap[f.key]=normalized.value;
+                        snap[f.key]=normalized.value;
                         return true;
                     });
                     r.appendChild(val);
                 } else {
                     // text: plain editable
                     const val=document.createElement('div');val.className='sp-row-value';val.textContent=str(d[f.key])||'\u2014';
-                    mkEditable(val,()=>str(d[f.key])||'',v=>{d[f.key]=v;const snap=getLatestSnapshot();if(snap)snap[f.key]=v});
+                    editable(val,()=>str(d[f.key])||'',(snap,v)=>{snap[f.key]=v});
                     r.appendChild(val);
                 }
                 frag.appendChild(r);

@@ -1,3 +1,4 @@
+import { installChatDisk } from './helpers/chat-disk.mjs';
 import assert from 'node:assert/strict';
 import { installThoughtDom } from './helpers/thought-dom.mjs';
 
@@ -9,6 +10,7 @@ const ctx = {
     chatMetadata: { scenepulse: { snapshots: {} } }, extensionSettings: { scenepulse: {} },
     saveMetadata() {}, saveSettingsDebounced() {},
 };
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.toastr = { error() {}, warning() {}, info() {}, success() {} };
 let now = 1000;
@@ -60,7 +62,10 @@ document.getElementById = id => { if (id === 'sp-thought-panel') throw new Error
 const result = await processExtraction(1, { elapsed: '1 minute', characters: [] }, 'test', {
     frozenRequestSchema: { type: 'object', properties: { elapsed: { type: 'string' }, characters: { type: 'array' } } },
 });
-assert.ok(result, 'a presentation exception does not reject a saved extraction');
+assert.ok(result, 'a presentation exception does not reject a valid extraction');
+assert.equal(disk.header.scenepulse.snapshots[1], undefined, 'the extraction is pending until a native save');
+await disk.nativeSave();
 assert.ok(getSnapshotFor(1), 'the saved snapshot survives presentation failure');
+assert.ok(disk.header.scenepulse.swipeSnapshots[1][0], 'snapshot is present on read-back');
 document.getElementById = lookup;
 console.log('panel-update-boundary.test.mjs: passed');

@@ -19,7 +19,7 @@ globalThis.window = { addEventListener() {} };
 
 const { prepareSnapshotContext, CONTINUITY_RULES, CONTINUITY_CONTEXT_NOTE } = await import('../src/continuity.js');
 const { buildDynamicSchema, buildRequestSchema } = await import('../src/schema.js');
-const { getSettings, getActiveSchema, getActivePrompt, saveSnapshot, getSnapshotFor, getLatestSnapshot } = await import('../src/settings.js');
+const { getSettings, getActiveSchema, getActivePrompt, stageSnapshot: saveSnapshot, getSnapshotFor, getLatestSnapshot } = await import('../src/settings.js');
 const { getActiveProfile } = await import('../src/profiles.js');
 const { buildInlineTrackerPrompt, scenePulseInterceptor } = await import('../src/generation/interceptor.js');
 const { mergeDelta, preserveOffSceneEntities } = await import('../src/generation/delta-merge.js');

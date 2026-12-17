@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { installChatDisk } from './helpers/chat-disk.mjs';
+import { captureMetadataWrite } from '../src/chat-metadata-write.js';
 
 const validTracker = {
     time:'10:00:00',date:'07/21/2026 (Tuesday)',elapsed:'1m (conversation)',location:'Hall > Manor',weather:'Clear',temperature:'22°C — mild',
@@ -19,6 +21,7 @@ const ctx = {
     saveMetadata() {}, saveSettingsDebounced() {}, saveChat: async () => {},
     generateRawData: async () => { requests++; return JSON.stringify(validTracker); },
 };
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 globalThis.toastr = { error() {}, warning() {}, info() {}, success() {} };
@@ -37,12 +40,13 @@ const ctrl = await import('../src/generation/scene-build-controller.js');
 const { currentChatKey } = await import('../src/message-fingerprint.js');
 const { onCharMsg } = await import('../src/ui/message.js');
 function begin() {
+    disk.commit();
     state.setCancelRequested(false);
     state.setGenerating(false);
     state.setInlineExtractionDone(false);
     state.setInlineGenStartMs(Date.now());
     const op = ctrl.startSceneBuild({ messageId: 1, swipeId: 0, source: 'auto:together', chatKey: currentChatKey() });
-    state.setInlineGenerationContext({ mesIdx: 1, swipeId: 0, chatKey: currentChatKey(), sceneBuildOperationId: op.operationId });
+    state.setInlineGenerationContext({ mesIdx: 1, swipeId: 0, chatKey: currentChatKey(), metadataTicket: captureMetadataWrite(), sceneBuildOperationId: op.operationId });
     return op;
 }
 
@@ -66,6 +70,7 @@ try {
     assert.equal(requests,2,'rejected continuation must fall through to Tier 2');
     assert.ok(debugLog.some(line=>line.includes('pipeline rejected tracker, escalating to full separate generation')));
     assert.ok(!debugLog.some(line=>line.includes('Together continuation: succeeded')),'rejected tracker is not logged as saved');
+    await disk.nativeSave();
     assert.ok(getSnapshotFor(1),'Tier 2 saves the recovered scene');
 
     together._setTogetherProcessExtractionForTests(async (_idx,_data,_source,opts) => {forwarded=opts;return {ok:true};});
@@ -91,6 +96,7 @@ try {
     clearForceFullState();
     await onCharMsg(3);
     assert.equal(requests,1,'frozen full continuation saves without a separate request');
+    await disk.nativeSave();
     assert.ok(getSnapshotFor(3),'full continuation creates a real snapshot');
     assert.equal(getSnapshotFor(3)._spMeta.deltaTurnsSinceFull,0,'saved scene is full');
 

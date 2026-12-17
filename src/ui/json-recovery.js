@@ -2,23 +2,43 @@
 
 import { t } from '../i18n.js';
 import { esc } from '../utils.js';
-import { SP_MARKER_START,SP_MARKER_END,parseTrackerCandidate } from '../generation/extraction.js';
+import {findTrackerBlock} from '../generation/stopped-together-reply.js';
+import { parseTrackerCandidate } from '../generation/extraction.js';
 import { processExtraction } from '../generation/pipeline.js';
-import { getPrevSnapshot,ensureChatSaved } from '../settings.js';
+import {flushMetadata} from '../chat-metadata-write.js';
+import {fingerprintChat} from '../message-fingerprint.js';
+import { getPrevSnapshot } from '../settings.js';
 import { setLastExtractionFailure } from '../state.js';
 import { captureOperationOwner,validateOperationOwner } from '../message-fingerprint.js';
 
-function _stripInlinePayload(mesIdx){
+export function prepareInlineRepair(mesIdx){
     const ctx=SillyTavern.getContext();const msg=ctx.chat?.[mesIdx];if(!msg)return;
-    const raw=String(msg.mes||'');let cleaned=raw;const start=raw.indexOf(SP_MARKER_START);
-    if(start!==-1){const end=raw.indexOf(SP_MARKER_END,start);cleaned=raw.substring(0,start)+(end===-1?'':raw.substring(end+SP_MARKER_END.length))}
-    else cleaned=raw.replace(/```json\s*\n?[\s\S]*?(?:```\s*$|$)/i,'');
+    const raw=String(msg.mes||'');
+    const block=findTrackerBlock(raw);
+    if (!block) return;
+    let cleaned=raw.slice(0,block.start)+raw.slice(block.end);
     cleaned=cleaned.replace(/\n{3,}$/,'\n\n').trimEnd();if(cleaned===raw)return;
-    msg.mes=cleaned;const swipe=Math.max(0,Number(msg.swipe_id??0)||0);
-    if(Array.isArray(msg.swipes)&&msg.swipes[swipe]!=null)msg.swipes[swipe]=cleaned;
-    const el=document.querySelector(`.mes[mesid="${mesIdx}"] .mes_text`);
-    if(el){try{const f=ctx.messageFormatting;el.innerHTML=typeof f==='function'?f(cleaned,msg.name,msg.is_system,msg.is_user,mesIdx):esc(cleaned)}catch{el.textContent=cleaned}}
-    ensureChatSaved();
+    const swipe=msg.swipe_id??0;
+    const matches=rows=>rows[mesIdx]?.mes===cleaned && (rows[mesIdx].swipe_id??0)===swipe &&
+        (!Array.isArray(rows[mesIdx].swipes) || rows[mesIdx].swipes[swipe]===cleaned);
+    return {
+        matches,
+        apply(live,data) {
+            const row=live.chat[mesIdx];
+            const snap=data.swipeSnapshots?.[mesIdx]?.[swipe];
+            if (!snap || row!==msg || row.mes!==raw || (row.swipe_id??0)!==swipe)
+                throw Object.assign(new Error('Reply changed'),{conflict:true});
+            row.mes=cleaned;
+            if(Array.isArray(row.swipes))row.swipes[swipe]=cleaned;
+            snap._spMeta.sourceFingerprint=fingerprintChat(live.chat,mesIdx,swipe);
+            data.snapshots[mesIdx]=snap;
+        },
+        rollback(live) {
+            if (live.chat[mesIdx]!==msg || !matches(live.chat)) return;
+            msg.mes=raw;
+            if(Array.isArray(msg.swipes))msg.swipes[swipe]=raw;
+        }
+    };
 }
 
 export function showJsonRecovery({mesIdx,failure,onRetry,stripInline=false,source='manual:json-recovery'}){
@@ -46,11 +66,12 @@ function _openEditor({card,mesIdx,failure,stripInline,source}){
         if(applyBtn.disabled||!validate())return;
         const owner=failure.owner||captureOperationOwner(mesIdx,failure.swipeId);const check=validateOperationOwner(owner,{requireSource:!!owner.sourceFingerprint});
         if(!check.valid){status.textContent='STALE_CONTEXT: '+t('The chat changed. Reopen recovery from the current message.');status.style.color='var(--sp-red, #e06c75)';return}
-        applyBtn.disabled=true;if(stripInline)_stripInlinePayload(mesIdx);
+        applyBtn.disabled=true;const repair=stripInline?prepareInlineRepair(mesIdx):undefined;
         const freshOwner=captureOperationOwner(mesIdx,failure.swipeId);
-        const result=await processExtraction(mesIdx,parsed,source,{swipeId:failure.swipeId,expectedSwipeId:failure.swipeId,owner:freshOwner,baseSnapshot:getPrevSnapshot(mesIdx)});
+        const result=await processExtraction(mesIdx,parsed,source,{repair,swipeId:failure.swipeId,expectedSwipeId:failure.swipeId,owner:freshOwner,baseSnapshot:getPrevSnapshot(mesIdx)});
         applyBtn.disabled=false;
-        if(!result){status.textContent='STALE_CONTEXT: '+t('The result was not saved because the chat changed.');status.style.color='var(--sp-red, #e06c75)';return}
+        if(!result || !await flushMetadata()){status.textContent='STALE_CONTEXT: '+t('The result was not saved because the chat changed.');status.style.color='var(--sp-red, #e06c75)';return}
+        if(repair)SillyTavern.getContext().updateMessageBlock?.(mesIdx,SillyTavern.getContext().chat[mesIdx]);
         setLastExtractionFailure(null);overlay.remove();card.remove();toastr.success(t('Scene data recovered'),'ScenePulse');
     });
     overlay.addEventListener('click',e=>{if(e.target===overlay)overlay.remove()});document.body.appendChild(overlay);textarea.focus();

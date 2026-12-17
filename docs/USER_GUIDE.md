@@ -553,3 +553,13 @@ ScenePulse started as a desire for something more — a scene-aware companion th
 Their ideas and approaches directly shaped what ScenePulse is becoming. If you're exploring scene tracking or extensions for SillyTavern, give them a look.
 
 [Full changelog](../CHANGELOG.md) · [GPL-3.0 license](../LICENSE)
+
+## Saving and recovery
+
+Back up personal and group chat JSONL files before opening old branches with this build. Each chat stores its scene memory under `chat_metadata.scenepulse`. No server plugin is required.
+
+Separate waits for the reply to appear on disk and saves the completed scene automatically, even if you send nothing else. Together normally includes the scene in SillyTavern's own reply save. Manual edits are batched. Wait for **Scene saved** before switching devices. Avoid editing the same chat from two tabs or devices at once.
+
+Pending changes live only in this tab. Reloading, closing the tab or changing accounts can lose them. There is no draft storage setting. A failed write is retried after 2, 5 and 15 seconds. **Retry** checks the file and retries the save without asking the model again. **Download** saves a JSON copy of the pending scene data, which may contain private content. **Cancel** discards queued changes. It cannot undo a write already sent to SillyTavern. If the result is unknown, retry verification first. On a conflict, download your changes and reopen the chat before editing again.
+
+A branch uses history up to its fork. Only facts that can be traced to the branch are carried forward into its Wiki. Older archives without source information may be incomplete in a branch. A completed check removes snapshots whose origin cannot be verified from the child file. An unavailable or malformed response pauses verification. A reported missing parent can leave inherited snapshots unverifiable. Reopen after temporary errors. You can manually regenerate missing scenes, which can incur model charges and produce different results. Restore a backup to recover the exact original data.

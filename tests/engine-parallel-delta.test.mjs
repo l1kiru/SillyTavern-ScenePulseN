@@ -1,6 +1,6 @@
+import { installChatDisk } from './helpers/chat-disk.mjs';
 import assert from 'node:assert/strict';
 
-let metadataSaves = 0;
 let legacyCalls = 0;
 const names = ['Alice', 'Bob', 'Carol', 'Dana'];
 const makeCharacter = (name, role = 'Companion') => ({
@@ -47,9 +47,10 @@ const ctx = {
     generateRawData: async () => { legacyCalls++; throw new Error('legacy transport must not run'); },
     stopGeneration() { return true; },
     getWorldInfoPrompt: async () => { throw new Error('World Info should not be scanned'); },
-    saveMetadata() { metadataSaves++; }, saveSettingsDebounced() {},
+    saveSettingsDebounced() {},
 };
 
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 globalThis.toastr = { error() {}, warning() {}, info() {}, success() {} };
@@ -69,10 +70,10 @@ globalThis.document = {
 };
 globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 720 };
 
-const { saveSnapshot, getSnapshotFor } = await import('../src/settings.js');
+const { stageSnapshot: saveSnapshot, getSnapshotFor } = await import('../src/settings.js');
 const { generateTracker } = await import('../src/generation/engine.js');
 saveSnapshot(1, structuredClone(previous), 0);
-const savesBefore = metadataSaves;
+disk.commit();
 
 const laneCalls = [];
 ctx.ConnectionManagerRequestService = {
@@ -105,7 +106,10 @@ assert.equal(result?._spMeta?.deltaMode, true);
 assert.equal(result?._spMeta?.parallel?.mode, 'parallel-delta');
 assert.equal(result?._spMeta?.request?.strategy, 'connection-profile-parallel-delta');
 assert.equal(result?._spMeta?.timing?.transport, 'profile-bound-parallel-delta');
-assert.equal(metadataSaves - savesBefore, 1, 'Parallel Delta commits exactly one final snapshot');
+assert.equal(disk.header.scenepulse.snapshots[3], undefined, 'no lane writes an intermediate snapshot');
+await disk.nativeSave();
+assert.equal(disk.header.scenepulse.snapshots[3].sceneSummary, result.sceneSummary);
+assert.deepEqual(Object.keys(disk.header.scenepulse.swipeSnapshots[3]), ['0']);
 assert.deepEqual(laneCalls, ['core', 'characters-0', 'characters-1', 'global'], 'four-character light schema uses two-character batches plus Global');
 assert.equal(getSnapshotFor(3, 0)?._spMeta?.parallel?.mode, 'parallel-delta');
 

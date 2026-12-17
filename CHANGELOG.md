@@ -2,6 +2,12 @@
 
 All notable changes to ScenePulse are documented in this file.
 
+### [7.2.2-rc.1]
+
+- Separate saves the last scene automatically. Chat writes use JSONL verification and an in-memory retry queue. Together tracks the host save.
+- Improved swipe ownership, stopped response cleanup, manual JSON repair and branch-specific Wiki history.
+- Back up chat JSONL files before testing. Completed branch checks can permanently remove unverified snapshots. Reloading discards pending drafts.
+
 ### [7.2.1]
 
 Version **7.2.1** — 17 October 2026. Minimum SillyTavern version

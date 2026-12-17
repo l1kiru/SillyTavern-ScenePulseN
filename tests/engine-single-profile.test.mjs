@@ -1,6 +1,6 @@
+import { installChatDisk } from './helpers/chat-disk.mjs';
 import assert from 'node:assert/strict';
 
-let metadataSaves = 0;
 let legacyCalls = 0;
 const names = ['Alice', 'Bob', 'Carol', 'Dana'];
 const makeCharacter = (name, role = 'Companion') => ({
@@ -47,9 +47,10 @@ const ctx = {
     generateRawData: async () => { legacyCalls++; throw new Error('legacy transport must not run'); },
     stopGeneration() { return true; },
     getWorldInfoPrompt: async () => { throw new Error('World Info should not be scanned'); },
-    saveMetadata() { metadataSaves++; }, saveSettingsDebounced() {},
+    saveSettingsDebounced() {},
 };
 
+const disk = installChatDisk(ctx);
 globalThis.SillyTavern = { getContext: () => ctx };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 const errorToasts = [];
@@ -70,10 +71,10 @@ globalThis.document = {
 };
 globalThis.window = { addEventListener() {}, innerWidth: 1280, innerHeight: 720 };
 
-const { saveSnapshot, getSnapshotFor } = await import('../src/settings.js');
+const { stageSnapshot: saveSnapshot, getSnapshotFor } = await import('../src/settings.js');
 const { generateTracker, continuationReprompt, cancelGeneration } = await import('../src/generation/engine.js');
 saveSnapshot(1, structuredClone(previous), 0);
-const savesBefore = metadataSaves;
+disk.commit();
 
 
 let calls=0,stops=0;
@@ -93,6 +94,8 @@ assert.equal(result._spMeta.timing.attempts[0].outputTokensEstimate,
  Math.ceil(new TextEncoder().encode(JSON.stringify(previous)).length / 3.35));
 assert.equal(legacyCalls,0);
 assert.equal(calls,1);
+await disk.nativeSave();
+assert.equal(disk.header.scenepulse.snapshots[3].location, previous.location);
 const continued=await continuationReprompt('The group agrees.',{mesIdx:3});
 assert.equal(continued?.location,previous.location);
 assert.equal(calls,2);
@@ -138,6 +141,7 @@ for (const transport of ['profile', 'current']) {
     ctx.generateRawData = async () => JSON.stringify(previous);
     errorToasts.length = 0;
     assert.equal((await generateTracker(3))?.location, previous.location);
+    await disk.nativeSave();
     assert.deepEqual(errorToasts, []);
 }
 console.log('engine-single-profile: passed');

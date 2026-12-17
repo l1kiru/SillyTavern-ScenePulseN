@@ -1,3 +1,5 @@
+import { finalizedRows, captureBranchSource, hasBranchBoundary, matchesSnapshotOccurrence, reconcileBranchMemory, stampBranchSnapshot } from './branch-memory.js';
+import { trackNativeSave, unchangedTarget, pendingScene, readParentChat, verifyMetadataSource, captureMetadataWrite, persistMetadata, isMetadataWriteCurrent, observeChatMetadata, noteNativeSnapshot, saveEditedMetadata, getUnconfirmedEditView } from './chat-metadata-write.js';
 // ScenePulse — Settings & Data Access Module
 // Extracted from index.js lines 413-453, 786-895
 
@@ -19,7 +21,7 @@ import {
     migrateOrphanRootData,
     normalizeCustomFieldValue,
 } from './profiles.js';
-import { currentChatKey, currentChatFingerprint, buildActiveFingerprintIndex, FINGERPRINT_VERSION } from './message-fingerprint.js';
+import { currentChatKey, currentChatFingerprint, fingerprintChat, buildActiveFingerprintIndex, FINGERPRINT_VERSION } from './message-fingerprint.js';
 import { customPanelActivationKey, normalizePanelActivationMode, normalizePanelActivationStrategy, normalizeSceneTags } from './panel-activation-policy.js';
 import { loadPanelLibrary, syncPinnedLibraryPanels } from './panel-library.js';
 import { characterMatchesAudience, normalizeAudience } from './character-audience.js';
@@ -160,9 +162,9 @@ export function ensureChatPanels() {
         if (!ctx.chatMetadata.scenepulse) ctx.chatMetadata.scenepulse = { snapshots: {} };
         if (!Array.isArray(ctx.chatMetadata.scenepulse.chatPanels)) {
             ctx.chatMetadata.scenepulse.chatPanels = structuredClone(seed);
-            try { ctx.saveMetadata(); } catch {}
+
         }
-        syncPinnedLibraryIntoChat(ctx.chatMetadata.scenepulse.chatPanels, { save: true });
+        syncPinnedLibraryIntoChat(ctx.chatMetadata.scenepulse.chatPanels);
         return ctx.chatMetadata.scenepulse.chatPanels;
     } catch { return seed; }
 }
@@ -182,7 +184,7 @@ export function syncPinnedLibraryIntoChat(chatPanels = null, { save = false, lib
     if (changed) {
         target.splice(0, target.length, ...synced.panels);
         if (save) {
-            try { SillyTavern.getContext()?.saveMetadata?.(); } catch {}
+            void saveEditedMetadata();
         }
     }
     return {
@@ -199,7 +201,7 @@ export function syncPinnedLibraryIntoChat(chatPanels = null, { save = false, lib
 export function saveChatPanels() {
     try {
         const ctx = SillyTavern.getContext();
-        if (ctx && ctx.chatMetadata) ctx.saveMetadata();
+        if (ctx && ctx.chatMetadata) void saveEditedMetadata();
     } catch {}
 }
 
@@ -213,7 +215,7 @@ export function getPanelActivationStrategy(s=getSettings()) {
 
 export function getRequestedPanelActivationStrategy(s=getSettings()) {
     try {
-        const data=SillyTavern.getContext().chatMetadata?.scenepulse;
+        const data=pendingScene() ?? SillyTavern.getContext().chatMetadata?.scenepulse;
         if(data&&Object.hasOwn(data,'panelActivationStrategy')){
             return normalizePanelActivationStrategy(data.panelActivationStrategy);
         }
@@ -227,9 +229,13 @@ export function setPanelActivationStrategy(value) {
     try {
         const ctx=SillyTavern.getContext();
         if(!ctx?.chatMetadata)return strategy;
-        if(!ctx.chatMetadata.scenepulse)ctx.chatMetadata.scenepulse={snapshots:{}};
-        ctx.chatMetadata.scenepulse.panelActivationStrategy=strategy;
-        ctx.saveMetadata?.();
+        if (!ctx.chatId) {
+            (ctx.chatMetadata.scenepulse ??= {snapshots:{}}).panelActivationStrategy=strategy;
+            return strategy;
+        }
+        const draft=structuredClone(pendingScene(ctx) ?? ctx.chatMetadata.scenepulse ?? {snapshots:{}});
+        draft.panelActivationStrategy=strategy;
+        void saveEditedMetadata(draft);
     } catch {}
     return strategy;
 }
@@ -262,7 +268,7 @@ export function clearLatestCustomPanelValues(specs) {
         }
     }
     if (changed) {
-        try { SillyTavern.getContext().saveMetadata(); } catch {}
+        void saveEditedMetadata();
     }
     return changed;
 }
@@ -346,7 +352,7 @@ export function reconcileLatestCustomPanelValues(previousPanels, nextPanels, {
                     }
                 }
             }
-            if(changed){try{SillyTavern.getContext().saveMetadata()}catch{}}
+            if(changed)void saveEditedMetadata();
         }
     }
     return changed;
@@ -443,8 +449,85 @@ export function anyPanelsActive(){
     return hasBuiltInPanel||hasCustomPanel;
 }
 
-export function getTrackerData(){
-    const m=SillyTavern.getContext().chatMetadata;if(!m)return{snapshots:{}};
+const branchViews = new WeakMap();
+let lastBranchSource;
+const branchSources=new WeakMap();
+const checkingBranches=new WeakSet();
+
+async function resolveParent(ticket,ctx,visited) {
+    const name=ctx.chatMetadata.main_chat;
+    if (!name || hasBranchBoundary(ctx.chatMetadata.scenepulse ?? {},ctx)) return;
+    if (visited.has(name) || visited.size>32) throw new Error('Invalid branch ancestry');
+    visited.add(name);
+    const parent=await readParentChat(ticket,name);
+    if (!parent) return;
+    if (!finalizedRows(parent.chat)) throw new Error('Unfinished parent');
+    const tracker=structuredClone(parent.chatMetadata.scenepulse ?? {});
+    if (parent.chatMetadata.main_chat) {
+        const source=await resolveParent(ticket,parent,visited);
+        reconcileBranchMemory(tracker,parent,{source});
+    }
+    return captureBranchSource(parent,tracker);
+}
+
+// A failed read is not proof of missing history. Block destructive projection
+// until both the loaded child and its ancestry have been checked.
+export async function verifyLoadedBranch(ctx=SillyTavern.getContext()) {
+    const header=ctx.chatMetadata;
+    if (!header?.main_chat || !header.scenepulse) return true;
+    checkingBranches.add(header);
+    const ticket=captureMetadataWrite(ctx);
+    try {
+        if (!ticket || !header.integrity || !await verifyMetadataSource(ticket) ||
+            !finalizedRows(ctx.chat)) return false;
+        const source=await resolveParent(ticket,ctx,new Set([ctx.chatId]));
+        if (!isMetadataWriteCurrent(ticket)) return false;
+        const data=structuredClone(header.scenepulse);
+        const count=value=>Object.keys(value.swipeSnapshots??{}).length
+            ? Object.values(value.swipeSnapshots).reduce((n,b)=>n+Object.keys(b??{}).length,0)
+            : Object.keys(value.snapshots??{}).length;
+        const before=count(data);
+        const changed=reconcileBranchMemory(data,ctx,{source});
+        branchSources.set(header,source);
+        branchViews.delete(header);
+        if (changed) {
+            if (!await persistMetadata(ticket,data,{sameHistory:true})) return false;
+            if (before>count(data)) globalThis.toastr?.info?.(t('Unverified branch snapshots removed')+' '+(before-count(data)),'ScenePulse');
+        }
+        checkingBranches.delete(header);
+        return true;
+    } catch {return false;}
+}
+
+
+export function rememberChatForBranch(ctx = SillyTavern.getContext()) {
+    const tracker = getTrackerData();
+    const source = captureBranchSource(ctx, tracker);
+    if (source) lastBranchSource = source;
+}
+
+export function getTrackerData({ forNativeWrite = false } = {}){
+    const ctx = SillyTavern.getContext();
+    const previous = !forNativeWrite && getUnconfirmedEditView(ctx);
+    if (previous) {
+        const view = structuredClone(previous);
+        _syncActiveSnapshotMirrors(view, { trustedOnly: true });
+        return view;
+    }
+    const header = ctx.chatMetadata;
+    if (!header) return { snapshots: {} };
+    observeChatMetadata(ctx);
+    let m = header;
+    if (header.main_chat) {
+        let view = branchViews.get(header);
+        if (!view || view.source !== header.scenepulse) {
+            const data = structuredClone(header.scenepulse ?? {});
+            reconcileBranchMemory(data,ctx,{source:branchSources.has(header)?branchSources.get(header):lastBranchSource});
+            view = { source: header.scenepulse, data };
+            branchViews.set(header, view);
+        }
+        m = { scenepulse: view.data };
+    }
     if(!m.scenepulse)m.scenepulse={snapshots:{}};
     if(!m.scenepulse.snapshots||typeof m.scenepulse.snapshots!=='object')m.scenepulse.snapshots={};
     if(!m.scenepulse.swipeSnapshots||typeof m.scenepulse.swipeSnapshots!=='object')m.scenepulse.swipeSnapshots={};
@@ -452,8 +535,8 @@ export function getTrackerData(){
     // The activeTasks quest tier was removed in v6.8.9. Old chats may still
     // have the field persisted in their saved metadata. This migration runs
     // lazily on first read of a chat's tracker data: if any snapshot still
-    // contains activeTasks, strip it from every snapshot in the chat and
-    // persist the cleaned metadata back to disk. Idempotent — guarded by
+    // contains activeTasks, strip it from the in-memory projection.
+    // This read does not save the file. Idempotent — guarded by
     // a per-chat flag so the scan only runs once.
     if(!m.scenepulse._spActiveTasksMigrated){
         let stripped=0;
@@ -467,7 +550,7 @@ export function getTrackerData(){
         m.scenepulse._spActiveTasksMigrated=true;
         if(stripped>0){
             log('Migration v6.8.9: stripped activeTasks from',stripped,'snapshot(s) in this chat');
-            try{SillyTavern.getContext().saveMetadata()}catch(e){warn('Migration save failed:',e?.message)}
+
         }
     }
     // ── v6.8.11 migration: run consolidateQuests over every snapshot ──────
@@ -492,7 +575,7 @@ export function getTrackerData(){
         m.scenepulse._spQuestDedupMigrated=true;
         if(touched>0){
             log('Migration v6.8.11: consolidated quest duplicates in',touched,'snapshot(s) in this chat');
-            try{SillyTavern.getContext().saveMetadata()}catch(e){warn('Migration save failed:',e?.message)}
+
         }
     }
     // ── v6.22.1 migration: backfill the wiki archive ─────────────────────
@@ -503,7 +586,7 @@ export function getTrackerData(){
     if(!m.scenepulse._spWikiArchiveBackfilled){
         try { _backfillWikiArchive(m.scenepulse); } catch(e) { warn('Wiki archive backfill:', e?.message); }
         m.scenepulse._spWikiArchiveBackfilled = true;
-        try{SillyTavern.getContext().saveMetadata()}catch(e){warn('Backfill save failed:',e?.message)}
+
     }
     // ── v6.8.14 migration: strip {{user}} from characters/relationships/charactersPresent ──
     // Heals chats where the model emitted the user as a character entry
@@ -538,7 +621,7 @@ export function getTrackerData(){
         m.scenepulse._spUserStripMigrated=true;
         if(touched>0){
             log('Migration v6.8.14: stripped {{user}} entries from',touched,'snapshot(s) in this chat');
-            try{SillyTavern.getContext().saveMetadata()}catch(e){warn('Migration save failed:',e?.message)}
+
         }
     }
     // ── v6.8.15 migration: fold deleted character fields into surviving ones ──
@@ -602,7 +685,7 @@ export function getTrackerData(){
         m.scenepulse._spCharTrimMigrated=true;
         if(touched>0){
             log('Migration v6.8.15: trimmed character schema in',touched,'snapshot(s) in this chat');
-            try{SillyTavern.getContext().saveMetadata()}catch(e){warn('Migration save failed:',e?.message)}
+
         }
     }
     // ── v6.8.18 migration: initialize aliases=[] on every stored character ──
@@ -640,7 +723,7 @@ export function getTrackerData(){
         m.scenepulse._spAliasesInitMigrated=true;
         if(touched>0){
             log('Migration v6.8.18: initialized character aliases in',touched,'snapshot(s) in this chat');
-            try{SillyTavern.getContext().saveMetadata()}catch(e){warn('Migration save failed:',e?.message)}
+
         }
     }
     // ── v6.8.30 migration: canonicalize paren-aliased name references ──
@@ -790,7 +873,7 @@ export function getTrackerData(){
         m.scenepulse._spNameCanonMigrated=true;
         if(touched>0){
             log('Migration v6.8.30: canonicalized paren-aliased name references in',touched,'snapshot(s) in this chat');
-            try{SillyTavern.getContext().saveMetadata()}catch(e){warn('Migration save failed:',e?.message)}
+
         }
     }
     // v6.27.22: migrate each legacy per-message snapshot into the swipe
@@ -806,7 +889,7 @@ export function getTrackerData(){
             if(!m.scenepulse.swipeSnapshots[id][swipeId])m.scenepulse.swipeSnapshots[id][swipeId]=snap;
         }
         m.scenepulse._spSwipeSnapshotsMigrated=true;
-        try{ctx.saveMetadata()}catch(e){warn('Swipe snapshot migration save failed:',e?.message)}
+
     }
     // v6.28.0: establish a provenance baseline for the active branch of
     // existing chats. Inactive legacy swipes remain explicitly "legacy"
@@ -823,7 +906,7 @@ export function getTrackerData(){
         }
         m.scenepulse._spFingerprintBaselineDone=true;
         m.scenepulse._spFingerprintBaselineVersion=FINGERPRINT_VERSION;
-        if(touched){try{ctx.saveMetadata()}catch(e){warn('Fingerprint baseline save failed:',e?.message)}}
+
     }
     _syncActiveSnapshotMirrors(m.scenepulse);
     return m.scenepulse;
@@ -840,14 +923,23 @@ function _snapshotFor(data,id,swipeId){
     return data.snapshots?.[key]??null;
 }
 
-function _syncActiveSnapshotMirrors(data){
+function _syncActiveSnapshotMirrors(data, { trustedOnly = false } = {}){
     const ctx=SillyTavern.getContext();
     data.snapshots={};
+    const branchIndex = (trustedOnly || ctx.chatMetadata?.main_chat) ? buildActiveFingerprintIndex(ctx.chat) : null;
     for(const[id,bucket]of Object.entries(data.swipeSnapshots||{})){
         if(!bucket||typeof bucket!=='object')continue;
         const active=String(_activeSwipeIdForContext(ctx,id));
-        if(bucket[active])data.snapshots[id]=bucket[active];
+        if ((Array.isArray(ctx.chat) && !ctx.chat[Number(id)]) || !bucket[active]) continue;
+        if (branchIndex && getSnapshotStatus(id, Number(active), bucket[active], branchIndex.get(Number(id))) === 'stale') continue;
+        data.snapshots[id]=bucket[active];
     }
+}
+
+export function getExportableSnapshots() {
+    const view = { ...getTrackerData() };
+    _syncActiveSnapshotMirrors(view, { trustedOnly: true });
+    return view.snapshots;
 }
 
 export function getActiveSwipeId(id){
@@ -872,7 +964,9 @@ export function getLatestSnapshotEntry(){
             const swipeId=_activeSwipeIdForContext(ctx,id);
             const snapshot=_snapshotFor(data,id,swipeId);
             if(!snapshot)continue;
-            return{id,swipeId,snapshot,status:getSnapshotStatus(id,swipeId,snapshot)};
+            const status = getSnapshotStatus(id, swipeId, snapshot);
+            if (ctx.chatMetadata?.main_chat && status === 'stale') continue;
+            return { id, swipeId, snapshot, status };
         }
         return null;
     }
@@ -1035,7 +1129,7 @@ export function mergeCharactersAcrossSnapshots(srcName, tgtName) {
     }
 
     if (snapsTouched > 0) {
-        try { SillyTavern.getContext().saveMetadata(); } catch (e) { warn('Manual merge save failed:', e?.message); }
+        void saveEditedMetadata();
     }
     log('Manual merge:', srcName, '→', tgtName,
         '| snaps touched=', snapsTouched,
@@ -1217,9 +1311,27 @@ function _backfillWikiArchive(data){
  *
  * @returns {{characters: Object<string, object>, relationships: Object<string, object>}}
  */
+function addPrunedFacts(view,data,ctx) {
+    const index=buildActiveFingerprintIndex(ctx.chat);
+    for(const [id,bucket] of Object.entries(data._spWikiSources??{})) {
+        const row=ctx.chat[id];
+        const facts=bucket?.[row?.swipe_id??0];
+        if (!row || !facts?.fingerprint || facts.fingerprint!==index.get(Number(id)) ||
+            !matchesSnapshotOccurrence(facts,row,row.swipe_id??0)) continue;
+        _updateWikiArchive(view,facts);
+    }
+}
+
 export function getWikiArchive(){
     const data = getTrackerData();
-    return _ensureArchive(data);
+    if (!SillyTavern.getContext().chatMetadata?.main_chat) return _ensureArchive(data);
+    // Build from the current path; the stored aggregate may describe another swipe.
+    const view = {};
+    addPrunedFacts(view,data,SillyTavern.getContext());
+    for (const key of Object.keys(data.snapshots).sort((a, b) => Number(a) - Number(b))) {
+        _updateWikiArchive(view, data.snapshots[key]);
+    }
+    return _ensureArchive(view);
 }
 
 /** Freeze the active character custom-field contracts for one request. */
@@ -1268,8 +1380,9 @@ export function sanitizeCharacterCustomFields(snapshot, {
     }
 }
 
-export function saveSnapshot(id,j,swipeId=getActiveSwipeId(id),{customFieldSpecs=null}={}){
-    const data=getTrackerData();
+function prepareSnapshot(id, result, swipeId, customFieldSpecs, queued=false) {
+    const data = structuredClone((queued && pendingScene()) || getTrackerData({ forNativeWrite: true }));
+    const j = structuredClone(result);
     // Persist only configured character custom fields whose values satisfy the
     // same type/range/enum contract used by the dynamic schema and inline UI.
     sanitizeCharacterCustomFields(j,{customFieldSpecs});
@@ -1283,6 +1396,7 @@ export function saveSnapshot(id,j,swipeId=getActiveSwipeId(id),{customFieldSpecs
         j._spMeta.sourceFingerprint = currentChatFingerprint(id, swipeId);
         j._spMeta.parentFingerprint = currentChatFingerprint(Number(id)-1);
         j._spMeta.fingerprintVersion = FINGERPRINT_VERSION;
+        stampBranchSnapshot(j, SillyTavern.getContext(), Number(id), Number(swipeId));
     }
     const key=String(id);const swipeKey=String(Math.max(0,Number(swipeId)||0));
     if(!data.swipeSnapshots[key]||typeof data.swipeSnapshots[key]!=='object')data.swipeSnapshots[key]={};
@@ -1300,11 +1414,59 @@ export function saveSnapshot(id,j,swipeId=getActiveSwipeId(id),{customFieldSpecs
     const MAX_STORED=s.maxSnapshots||0;
     if(MAX_STORED>0&&keys.length>MAX_STORED){
         const toRemove=keys.slice(0,keys.length-MAX_STORED);
-        for(const k of toRemove){delete data.snapshots[String(k)];delete data.swipeSnapshots[String(k)]}
+        for (const k of toRemove) {
+            for(const [slot,snap] of Object.entries(data.swipeSnapshots[k]??{})) {
+                if (!snap?._spMeta?.sourceFingerprint || !(snap.characters?.length || snap.relationships?.length)) continue;
+                const bucket=((data._spWikiSources??={})[k]??={});
+                bucket[slot]={
+                    fingerprint:snap._spMeta.sourceFingerprint,
+                    _spMeta:{branchOrigin:snap._spMeta.branchOrigin},
+                    characters:snap.characters, relationships:snap.relationships,
+                };
+            }
+            delete data.snapshots[k];
+            delete data.swipeSnapshots[k];
+        }
         log('Pruned',toRemove.length,'old snapshots, keeping',MAX_STORED,
             '(wiki archive preserves all characters)');
     }
-    SillyTavern.getContext().saveMetadata();
+    const header = SillyTavern.getContext().chatMetadata;
+    if (header.main_chat) {
+        for (const key of ['chatPanels', 'activeProfileId', 'persona', 'panelActivationStrategy']) {
+            if (Object.hasOwn(header.scenepulse ?? {}, key)) data[key] = structuredClone(header.scenepulse[key]);
+            else delete data[key];
+        }
+        // Only active, proven snapshots contribute to a child's archive.
+        delete data.relationshipGraph;
+        delete data._spArchive;
+        addPrunedFacts(data,data,SillyTavern.getContext());
+        for (const current of Object.values(data.snapshots)) _updateWikiArchive(data, current);
+    }
+    return data;
+}
+
+// Used during ST's normal reply save. This only stages the metadata.
+export function stageSnapshot(id, result, swipeId = getActiveSwipeId(id), { customFieldSpecs = null, native=false } = {}) {
+    const ctx = SillyTavern.getContext();
+    if (checkingBranches.has(ctx.chatMetadata)) return false;
+    const previous=native ? structuredClone(ctx.chatMetadata.scenepulse ?? {snapshots:{},swipeSnapshots:{}}) : null;
+    ctx.chatMetadata.scenepulse = prepareSnapshot(id, result, swipeId, customFieldSpecs);
+    noteNativeSnapshot(ctx);
+    rememberChatForBranch(ctx);
+    if (native) trackNativeSave(ctx,previous);
+    return true;
+}
+
+export async function saveSnapshot(id, result, swipeId = getActiveSwipeId(id), {
+    customFieldSpecs = null, ticket = captureMetadataWrite(), owns, validate, repair,
+} = {}) {
+    if (!isMetadataWriteCurrent(ticket) || checkingBranches.has(ticket.header)) return false;
+    if (!unchangedTarget(ticket,id,swipeId)) {
+        globalThis.toastr?.warning?.(t('Snapshot changed during generation. Keeping the newer version.'),'ScenePulse');
+        return false;
+    }
+    const data = prepareSnapshot(id, result, swipeId, customFieldSpecs, true);
+    return persistMetadata(ticket, data, { owns, validate, repair });
 }
 
 export function getSnapshotFor(id,swipeId=getActiveSwipeId(id)){const data=getTrackerData();return _snapshotFor(data,id,Math.max(0,Number(swipeId)||0))}
@@ -1350,16 +1512,108 @@ export function hasStaleSnapshotBefore(id){
 export function getPrevSnapshot(id){const data=getTrackerData();const ctx=SillyTavern.getContext();const index=buildActiveFingerprintIndex(ctx.chat);const sorted=Object.keys(data.swipeSnapshots||{}).map(Number).filter(Number.isFinite).sort((a,b)=>b-a);for(const k of sorted){if(k>=Number(id))continue;const swipeId=getActiveSwipeId(k);const snap=_snapshotFor(data,k,swipeId);if(snap&&getSnapshotStatus(k,swipeId,snap,index.get(k)||'')!=='stale')return snap}return null}
 
 /**
+ * Recreate the surviving swipes' old indices after ST compacts the arrays.
+ * The missing slot is unknown. In an active deletion the replacement stands
+ * in as the active reply for checking its own row only. Descendants then
+ * cannot be checked and are dropped.
+ */
+function chatBeforeSwipeReindex(chat, id, deleted) {
+    const message = chat[id];
+    if (!Array.isArray(message?.swipes) || !Number.isInteger(deleted)
+        || deleted < 0 || deleted > message.swipes.length || message.swipes[message.swipe_id] !== message.mes) return null;
+    const previous = {
+        ...message,
+        swipe_id: message.swipe_id >= deleted ? message.swipe_id + 1 : message.swipe_id,
+        swipes: message.swipes.slice(),
+        swipe_info: Array.isArray(message.swipe_info) ? message.swipe_info.slice() : [],
+    };
+    previous.swipes.splice(deleted, 0, null);
+    previous.swipe_info.splice(deleted, 0, null);
+    const previousChat = chat.slice();
+    previousChat[id] = previous;
+    return previousChat;
+}
+
+function filterSwipesBeforeReindex(data, previousChat, id, deleted, activeChanged) {
+    const index = buildActiveFingerprintIndex(previousChat);
+    let removed = 0;
+    for (const [key, swipes] of Object.entries(data.swipeSnapshots || {})) {
+        const messageId = Number(key);
+        if (messageId < id) continue;
+        const message = previousChat?.[messageId];
+        for (const [slot, snapshot] of Object.entries(swipes || {})) {
+            const swipe = Number(slot);
+            const meta = snapshot?._spMeta;
+            const exists = Number.isSafeInteger(swipe) && swipe >= 0 &&
+                (Array.isArray(message?.swipes) ? typeof message.swipes[swipe] === 'string' : message && swipe === 0);
+            const active = message?.swipe_id ?? 0;
+            const fingerprint = exists && (swipe === active ? index.get(messageId) : fingerprintChat(previousChat, messageId, swipe));
+            if (!exists || (messageId === id && swipe === deleted) || (activeChanged && messageId > id)
+                || meta?.fingerprintVersion !== FINGERPRINT_VERSION || meta.sourceFingerprint !== fingerprint
+                || meta.parentFingerprint !== (index.get(messageId - 1) ?? '')
+                || !matchesSnapshotOccurrence(snapshot, message, swipe)) {
+                delete swipes[slot];
+                removed++;
+            }
+        }
+        if (!Object.keys(swipes || {}).length) delete data.swipeSnapshots[key];
+    }
+    return removed;
+}
+
+/**
  * Reconcile stored snapshots after SillyTavern mutates the chat.
  * MESSAGE_DELETED passes the new chat length, not the deleted message id, so
  * message deletion is resolved from provenance instead of that event value.
  */
 export function reconcileSnapshotsAfterChatMutation({type='message-delete',messageId,swipeId,activeChanged=false}={}){
-    const data=getTrackerData();const ctx=SillyTavern.getContext();const chat=Array.isArray(ctx.chat)?ctx.chat:[];
+    const ctx = SillyTavern.getContext();
+    const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
+    const swipeDeletion = type === 'swipe-delete';
+    const branchSwipe = swipeDeletion && ctx.chatMetadata?.main_chat;
+    if (checkingBranches.has(ctx.chatMetadata)) return {data:getTrackerData(),removed:0,restamped:0,cutoff:null};
+    const previous = swipeDeletion && getUnconfirmedEditView(ctx);
+    if (previous) {
+        // After an unconfirmed edit the read-only fallback still has the old
+        // slot numbers. Even identical prose can belong to another variant.
+        // Hide that part of the fallback until the native write is confirmed.
+        for (const key of Object.keys(previous.swipeSnapshots)) {
+            if (Number(key) >= Number(messageId)) {
+                delete previous.swipeSnapshots[key];
+                delete previous.snapshots[key];
+            }
+        }
+        delete previous._spArchive;
+        delete previous.relationshipGraph;
+    }
+    // Use the native header for swipe deletion. The read-only view may be
+    // behind, and migrating after compaction could bless a shifted legacy slot.
+    const native = ctx.chatMetadata?.scenepulse;
+    const projection = branchViews.get(ctx.chatMetadata);
+    const proven = branchSwipe && projection?.source===native && hasBranchBoundary(projection.data,ctx);
+    const data = swipeDeletion ? structuredClone(proven ? projection.data : native) : getTrackerData({ forNativeWrite: true });
+    if (!data) return { data: getTrackerData(), removed: 0, restamped: 0, cutoff: null };
     let removed=0,restamped=0,cutoff=chat.length;
-
-    if(type==='swipe-delete'){
-        const id=Number(messageId);const deleted=Number(swipeId);const key=String(id);
+    let legacyPrefix;
+    if (swipeDeletion) {
+        const id = Number(messageId);
+        const deleted = Number(swipeId);
+        const key = String(id);
+        const previousChat = chatBeforeSwipeReindex(chat, id, deleted);
+        if (branchSwipe) {
+            if (!previousChat) return { data: getTrackerData(), removed, restamped, cutoff: null };
+            reconcileBranchMemory(data, { ...ctx, chat: previousChat }, { source: lastBranchSource, retainInactive:false });
+            if (!hasBranchBoundary(data, ctx)) return { data: getTrackerData(), removed, restamped, cutoff: null };
+        } else {
+            removed += filterSwipesBeforeReindex(data, previousChat, id, deleted, activeChanged);
+            // An unopened legacy file can still contain only per-message
+            // mirrors. Leave its unaffected prefix available for migration.
+            if (!data._spSwipeSnapshotsMigrated) {
+                legacyPrefix = Object.fromEntries(Object.entries(data.snapshots || {}).filter(
+                    ([messageKey]) => Number(messageKey) < id && !Object.hasOwn(data.swipeSnapshots || {}, messageKey),
+                ));
+            }
+        }
         const bucket=data.swipeSnapshots?.[key];
         if(bucket&&Number.isInteger(deleted)&&deleted>=0){
             const shifted={};
@@ -1371,7 +1625,7 @@ export function reconcileSnapshotsAfterChatMutation({type='message-delete',messa
             if(Object.keys(shifted).length)data.swipeSnapshots[key]=shifted;
             else delete data.swipeSnapshots[key];
         }
-        if(activeChanged){
+        if (branchSwipe && activeChanged) {
             for(const oldId of Object.keys(data.swipeSnapshots||{}).map(Number)){
                 if(oldId>id){delete data.swipeSnapshots[String(oldId)];removed++}
             }
@@ -1379,7 +1633,28 @@ export function reconcileSnapshotsAfterChatMutation({type='message-delete',messa
         // A removed swipe renumbers siblings. If the visible text did not
         // change, descendants remain valid but their numeric swipe component
         // changed; otherwise only sibling snapshots on this message survive.
+        // Pruned facts have the same swipe coordinates as retained scenes.
+        for (const [raw,bucket] of Object.entries(data._spWikiSources??{})) {
+            const n=Number(raw);
+            if (n<id) continue;
+            const shifted={};
+            for (const [slot,fact] of Object.entries(bucket)) {
+                const old=Number(slot);
+                if (!previousChat?.[n] || !chat[n] || (n===id && old===deleted) || (n>id && activeChanged) ||
+                    fact.fingerprint!==fingerprintChat(previousChat,n,old) ||
+                    !matchesSnapshotOccurrence(fact,previousChat[n],old)) continue;
+                const next=n===id && old>deleted ? old-1 : old;
+                shifted[next]={...fact,fingerprint:currentChatFingerprint(n,next)};
+            }
+            data._spWikiSources[raw]=shifted;
+        }
         const restampThrough=activeChanged?id:Infinity;
+        const anchors = branchSwipe && data._spBranchBoundary.legacyAnchors;
+        if (anchors) {
+            data._spBranchBoundary.legacyAnchors = Object.fromEntries(
+                Object.entries(anchors).filter(([key]) => Number(key.split(':')[0]) < id),
+            );
+        }
         for(const[rawId,swipes]of Object.entries(data.swipeSnapshots||{})){
             const snapshotId=Number(rawId);
             if(snapshotId<id||snapshotId>restampThrough||!chat[snapshotId])continue;
@@ -1389,6 +1664,15 @@ export function reconcileSnapshotsAfterChatMutation({type='message-delete',messa
                 snap._spMeta.sourceFingerprint=currentChatFingerprint(snapshotId,Number(rawSwipe));
                 snap._spMeta.parentFingerprint=currentChatFingerprint(snapshotId-1);
                 snap._spMeta.fingerprintVersion=FINGERPRINT_VERSION;restamped++;
+                if (anchors) {
+                    const oldSwipe = snapshotId === id && Number(rawSwipe) >= deleted ? Number(rawSwipe) + 1 : Number(rawSwipe);
+                    const anchor = anchors[rawId + ':' + oldSwipe];
+                    if (anchor) {
+                        data._spBranchBoundary.legacyAnchors[rawId + ':' + rawSwipe] = {
+                            occurrence: anchor.occurrence, fingerprint: snap._spMeta.sourceFingerprint,
+                        };
+                    }
+                }
             }
         }
     }else{
@@ -1410,12 +1694,72 @@ export function reconcileSnapshotsAfterChatMutation({type='message-delete',messa
     }
 
     _syncActiveSnapshotMirrors(data);
+    if (legacyPrefix) Object.assign(data.snapshots, legacyPrefix);
+    if (branchSwipe) {
+        // Verify the new slots too. Drop obsolete aggregates and let ST
+        // carry this header in its own pending chat save.
+        delete data._spArchive;
+        delete data.relationshipGraph;
+        reconcileBranchMemory(data, ctx);
+    }
+    if (ctx.chatMetadata?.main_chat && !swipeDeletion && !checkingBranches.has(ctx.chatMetadata)) {
+        ctx.chatMetadata.scenepulse=structuredClone(data);
+        noteNativeSnapshot(ctx);
+    }
+    if (swipeDeletion) {
+        ctx.chatMetadata.scenepulse = data;
+        noteNativeSnapshot(ctx);
+        rememberChatForBranch(ctx);
+    }
     return{data,removed,restamped,cutoff:type==='message-delete'?cutoff:null};
 }
 
-export function clearAllSnapshots(){
-    const data=getTrackerData();data.snapshots={};data.swipeSnapshots={};
-    return data;
+export function clearAllSnapshots(ticket) {
+    const data = structuredClone(pendingScene() ?? getTrackerData());
+    data.snapshots = {};
+    data.swipeSnapshots = {};
+    delete data._spArchive;
+    delete data._spWikiSources;
+    delete data.relationshipGraph;
+    data.memoryClearRevision = (Number(data.memoryClearRevision) || 0) + 1;
+    return persistMetadata(ticket, data, { sameHistory: true, replace: true });
+}
+
+// Capture the displayed snapshot by message, swipe and object identity.
+export function captureSnapshotEdit(messageId, viewMeta) {
+    const ctx = SillyTavern.getContext();
+
+    const entry = getSnapshotEntryForMessage(messageId);
+    if (!entry?.snapshot || entry.status === 'stale' || (entry.snapshot._spMeta !== viewMeta && (!viewMeta?.sourceFingerprint || entry.snapshot._spMeta?.sourceFingerprint !== viewMeta.sourceFingerprint))) return null;
+    return { header: ctx.chatMetadata, messageId: entry.id, swipeId: entry.swipeId, snapshot: entry.snapshot };
+}
+
+export function isSnapshotEditCurrent(target) {
+    const ctx = SillyTavern.getContext();
+    if (!target || target.header !== ctx.chatMetadata) return false;
+    const entry = getSnapshotEntryForMessage(target.messageId);
+    const meta=target.snapshot?._spMeta;
+    const same=entry?.snapshot===target.snapshot || (meta?.sourceFingerprint &&
+        entry?.snapshot?._spMeta?.sourceFingerprint===meta.sourceFingerprint &&
+        entry.snapshot._spMeta.savedAt===meta.savedAt);
+    return !!same && entry.swipeId===target.swipeId && entry.status!=='stale';
+}
+
+export function queueSnapshotEdit(target, mutate) {
+    if (!isSnapshotEditCurrent(target)) return false;
+    const previousView = structuredClone(getTrackerData());
+    const draft = structuredClone(pendingScene() ?? previousView);
+    const snap = _snapshotFor(draft, target.messageId, target.swipeId);
+    if (!snap || mutate(snap) === false) return false;
+    (snap._spMeta ??= {}).userEdited = true;
+    // JSONL may have deserialized the mirror and the canonical slot as two
+    // separate objects. Keep both representations of this selected swipe in sync.
+    draft.snapshots[String(target.messageId)] = snap;
+    return saveEditedMetadata(draft, {
+        draft, previousView, sameHistory: true, // The coordinator has already verified the session, file, integrity
+        // and full history when rebinding a reopened chat.
+        validate: () => isSnapshotEditCurrent({...target,header:SillyTavern.getContext().chatMetadata}),
+    });
 }
 
 // v6.13.0 (issue #15): schema/prompt now resolved through the active
@@ -1560,19 +1904,7 @@ export function canGenerateScene(ctx=_getContextSafe(),mesIdx=undefined,{require
     return true;
 }
 
-// Save chat to disk -- prevents message loss when profile switches trigger CHAT_CHANGED reload.
-// Coalescing: if called rapidly (e.g. by extraction + GENERATION_ENDED + other extensions like
-// MemoryBooks all saving metadata concurrently), concurrent callers share a single save promise.
-let _savePending=null;
-export async function ensureChatSaved(){
-    if(_savePending)return _savePending;
-    _savePending=(async()=>{
-        try{
-            const ctx=SillyTavern.getContext();
-            if(typeof ctx.saveChat==='function'){await ctx.saveChat();return}
-            warn('ensureChatSaved: SillyTavern context does not expose saveChat');
-        }catch(e){warn('ensureChatSaved:',e?.message)}
-        finally{_savePending=null}
-    })();
-    return _savePending;
+// Explicit editor actions use the same conflict check as tracker writes.
+export function ensureChatSaved() {
+    return saveEditedMetadata();
 }

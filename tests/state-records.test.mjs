@@ -19,7 +19,7 @@ globalThis.window = { innerWidth: 1280, addEventListener() {} };
 installThoughtDom();
 Object.defineProperty(performance, 'now', { configurable: true, value: () => 1000 });
 
-const { getSettings, getActiveSchema, getActivePrompt, saveSnapshot, getSnapshotFor } = await import('../src/settings.js');
+const { getSettings, getActiveSchema, getActivePrompt, stageSnapshot: saveSnapshot, getSnapshotFor } = await import('../src/settings.js');
 const { getActiveProfile, isBuiltInCharacterFieldKey } = await import('../src/profiles.js');
 const { prepareSnapshotContext, normalizeKnowledge } = await import('../src/continuity.js');
 const { normalizeTracker } = await import('../src/normalize.js');

@@ -1,3 +1,4 @@
+import { captureMetadataWrite, isMetadataWriteCurrent, verifyMetadataSource } from '../chat-metadata-write.js';
 import { estimateTokens } from '../token-count.js';
 import { prepareSnapshotContext, CONTINUITY_CONTEXT_NOTE } from '../continuity.js';
 // ── engine.js — Generation engine: preset management, profile switching, tracker generation ──
@@ -22,7 +23,7 @@ import { pushPair, markLastPairParseFailed } from '../raw-pairs.js';
 import { record as recordNetwork } from '../network-log.js';
 import {
     getSettings, getActiveSchema, getActivePrompt, getTrackerData,
-    getLatestSnapshot, getLatestSnapshotEntry, getPrevSnapshot, getActiveSwipeId, saveSnapshot, getTrustedSnapshotFor, ensureChatSaved,
+    getLatestSnapshot, getLatestSnapshotEntry, getPrevSnapshot, getActiveSwipeId, saveSnapshot, getTrustedSnapshotFor,
     getConnectionProfiles, getChatPresets, getResolvedConnectionProfileId, shouldUseDelta, clearForceFullState, rearmForceFullAfterFailedFullRun,
     hasStaleSnapshotBefore, buildProfileView,
     canGenerateScene, captureCharacterCustomFieldSpecs, getActivePanels, getLanguage, getPanelActivationStrategy, sanitizeCharacterCustomFields
@@ -42,7 +43,7 @@ import { runParallelDeltaBuild, runParallelFullBuild, shouldUseParallelDeltaBuil
 import { hasAutomaticPanels } from '../panel-activation-policy.js';
 import { assemblePrompt } from '../prompts/assembler.js';
 import { getActivePromptRole } from '../prompts/role.js';
-import { spSetGenerating, spPostGenShow } from '../ui/mobile.js';
+import { spSetGenerating } from '../ui/mobile.js';
 import { updatePanel } from '../ui/update-panel.js';
 import { cleanupGenUI } from '../ui/loading.js';
 import { setBrandState } from '../ui/panel.js';
@@ -94,8 +95,9 @@ async function _setConnectionProfile(ctx,value,eventName,label){
 
 export async function withProfileAndPreset(pid,pre,fn){
     const ctx=SillyTavern.getContext();const events=ctx.eventTypes||ctx.event_types||{};let pp=null,pr=null;
-    // Save chat BEFORE switching profile — prevents message loss if switch triggers CHAT_CHANGED
-    if(pid||pre)await ensureChatSaved();
+    if ((pid || pre) && !await verifyMetadataSource(captureMetadataWrite(ctx))) {
+        throw new Error('ScenePulse could not verify the saved chat before switching profiles');
+    }
     try{
         if(pid){const el=_profileElement();pp=el?.value??null;const ok=await _setConnectionProfile(ctx,pid,events.CONNECTION_PROFILE_LOADED,'Profile');if(!ok)throw new Error('Connection profile switch failed: '+pid)}
         // v6.23.7: empty preset is "(Same as current)" — leave the active preset
@@ -108,8 +110,6 @@ export async function withProfileAndPreset(pid,pre,fn){
         if(pre){try{for(const sel of['#settings_preset_openai','#settings_preset_chat']){const el=document.querySelector(sel);if(el){const has=Array.from(el.options).some(o=>o.value===pre);if(has){pr=el.value;const ok=await _changeAndWait(ctx,el,pre,sel==='#settings_preset_openai'?events.OAI_PRESET_CHANGED_AFTER:null,'Preset');if(!ok)throw new Error('Preset switch failed: '+pre);break}}}}catch(e){warn('Preset:',e)}}
         return await fn()
     }finally{
-        // Save chat BEFORE restoring profile — the generation may have saved new data
-        if(pid||pre)await ensureChatSaved();
         if(pr){try{for(const sel of['#settings_preset_openai','#settings_preset_chat']){const el=document.querySelector(sel);if(el){await _changeAndWait(ctx,el,pr,sel==='#settings_preset_openai'?events.OAI_PRESET_CHANGED_AFTER:null,'Preset restore');break}}}catch(e){warn('Preset restore:',e)}}
         if(pp!==null){try{await _setConnectionProfile(ctx,pp,events.CONNECTION_PROFILE_LOADED,'Profile restore')}catch(e){warn('Profile restore:',e)}}
     }
@@ -183,6 +183,8 @@ export async function generateTracker(mesIdx,partKey,opts){
     if(!getSettings().enabled){log('generateTracker: extension disabled, skipping');return null}
     if(!canGenerateScene(SillyTavern.getContext(),mesIdx)){log('generateTracker: no selected chat/message to analyze, skipping');return null}
     if(generating){warn('Busy, nonce=',genNonce);return null}
+    const metadataTicket = opts?.metadataTicket ?? captureMetadataWrite();
+    if (!isMetadataWriteCurrent(metadataTicket)) return null;
     setGenerating(true);setGenerationTargetMesIdx(mesIdx);setCancelRequested(false);spSetGenerating(true);setBrandState('generating');
     const myNonce=genNonce+1;setGenNonce(myNonce);
     const genStartMs=Date.now();
@@ -669,14 +671,23 @@ export async function generateTracker(mesIdx,partKey,opts){
         // Together Tier-2 fallback: attach lore trace finished from the original
         // inline generation (passed via runManualSceneBuild extraOpts).
         if(opts?.sceneSourceTrace)result._spMeta.sceneSourceTrace=opts.sceneSourceTrace;
-        // v6.9.8: first-run success confirmation — if this is the very
-        // first snapshot in the chat, show a welcome toast so the user
-        // knows ScenePulse is working.
-        const _isFirstSnap = Object.keys(getTrackerData().snapshots || {}).length === 0;
+        // Keep the preparation diagnostics with the snapshot. Confirmation
+        // comes from the read after SillyTavern's next native save.
+        const { chatKey: _snapshotTimingChatKey, ...preparedTiming } = buildTiming.timing;
+        result._spMeta.timing = { ...preparedTiming, status: 'prepared' };
         const saveTimingStage=buildTiming.startStage('save');
-        saveSnapshot(mesIdx,result,targetSwipeId,{customFieldSpecs:characterCustomFieldSpecs});
+        const saved = await saveSnapshot(mesIdx, result, targetSwipeId, {
+            customFieldSpecs: characterCustomFieldSpecs,
+            ticket: metadataTicket,
+            owns: () => genNonce === myNonce,
+            validate: () => validateOperationOwner(operationOwner, { requireSource: true }).valid,
+        });
+        if (!saved) {
+            finishBuildTiming('discarded', { reason: 'unconfirmed_metadata' });
+            return null;
+        }
         buildTiming.finishStage(saveTimingStage);
-        const finalTiming=finishBuildTiming('ok',{
+        const finalTiming=finishBuildTiming('pending_save',{
             validationWarnings:successfulValidationWarnings.length,
             ...(parallelBuildMeta?{
                 laneCount:parallelBuildMeta.lanes?.length||0,
@@ -690,18 +701,7 @@ export async function generateTracker(mesIdx,partKey,opts){
         // redundant and would expose an internal chat identifier on export.
         const {chatKey:_timingChatKey,...snapshotTiming}=finalTiming;
         result._spMeta.timing=snapshotTiming;
-        log('Snapshot saved for mesIdx=',mesIdx,'swipe=',targetSwipeId,'keys=',Object.keys(result).length,'elapsed=',genMeta.elapsed.toFixed(1)+'s','wall=',(finalTiming.wallMs/1000).toFixed(1)+'s','~tokens:',genMeta.promptTokens+genMeta.completionTokens);
-        if (_isFirstSnap) {
-            const _charCount = (result.characters || []).length;
-            toastr.success(
-                `${t('Scene tracked')}: ${_charCount}. ${t('The panel is live.')}`,
-                t('ScenePulse Active')
-            );
-        }
-        try {
-            updatePanel(result);
-            spPostGenShow(); // mobile: banner instead of panel popup
-        } catch (e) { warn('Snapshot saved, panel update failed:', e?.message || e); }
+        log('Snapshot prepared for next native save:', mesIdx, 'swipe=', targetSwipeId);
     }else{
         // Keep the last trusted scene visible; the recovery card is additive.
         const body=document.getElementById('sp-panel-body');
